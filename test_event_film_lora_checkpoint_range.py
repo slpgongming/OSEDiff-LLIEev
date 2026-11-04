@@ -1,4 +1,4 @@
-"""按 10k 整数倍批量评测 checkpoint，仅保留总体四项指标。"""
+"""按整数 k 间隔批量评测 Stage 2/3 checkpoint，仅保留总体六项指标。"""
 
 import argparse
 import csv
@@ -8,17 +8,19 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from my_utils.quality_metrics import METRIC_NAMES
 
 
-METRICS = ("psnr", "ssim", "lpips", "fid")
+METRICS = (*METRIC_NAMES, "fid")
 FIELDS = ("step", "checkpoint", "mode", "count", *METRICS)
 
 
 def checkpoint_steps(start_k, end_k, interval_k):
     """k 单位范围包含终点；终点不在等差序列上时不会额外添加。"""
+    # 起止点和间隔均按 1k 精度指定，不再要求是 10k 的整数倍。
     for name, value in (("start_k", start_k), ("end_k", end_k), ("interval_k", interval_k)):
-        if value < 0 or value % 10 or (name == "interval_k" and value == 0):
-            raise ValueError(f"{name} must be a nonnegative multiple of 10; interval_k must be positive (unit: k).")
+        if not isinstance(value, int) or value < 0 or (name == "interval_k" and value == 0):
+            raise ValueError(f"{name} must be a nonnegative integer; interval_k must be positive (unit: k).")
     if end_k < start_k:
         raise ValueError("end_k must be greater than or equal to start_k.")
     return [k * 1000 for k in range(start_k, end_k + 1, interval_k)]
@@ -84,9 +86,9 @@ def parse_args(argv=None):
     )
     parser.add_argument("--training_result_dir", required=True,
                         help="一次训练的结果目录或其 checkpoints 子目录。")
-    parser.add_argument("--start_k", type=int, required=True, help="起点，单位 k，须为 10 的非负整数倍。")
-    parser.add_argument("--end_k", type=int, required=True, help="终点，单位 k，须为 10 的非负整数倍。")
-    parser.add_argument("--interval_k", type=int, default=10, help="间隔，单位 k，默认 10。")
+    parser.add_argument("--start_k", type=int, required=True, help="起点，单位 k，须为非负整数。")
+    parser.add_argument("--end_k", type=int, required=True, help="终点，单位 k，须为非负整数。")
+    parser.add_argument("--interval_k", type=int, default=10, help="间隔，单位 k，须为正整数，例如 1～10，默认 10。")
     parser.add_argument("--output_dir", required=True, help="保存 checkpoint_metrics.csv 的目录。")
     parser.add_argument("--ablation_modes", default="correct,zero")
     parser.add_argument("--skip_missing", action="store_true",
@@ -118,7 +120,7 @@ def main(argv=None):
     rows = []
     for index, (step, checkpoint) in enumerate(selected, 1):
         print(f"[Checkpoint {index}/{len(selected)}] step={step}: {checkpoint}", flush=True)
-        # 子进程结束后释放上一权重的显存；临时目录只用于四项指标的交接。
+        # 子进程结束后释放上一权重的显存；临时目录只用于六项指标的交接。
         with tempfile.TemporaryDirectory(prefix="checkpoint_eval_", dir=output_dir) as temporary_dir:
             command = [sys.executable, str(evaluator), *evaluation_args,
                        "--osediff_path", str(checkpoint), "--output_dir", temporary_dir,

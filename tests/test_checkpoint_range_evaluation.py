@@ -21,9 +21,54 @@ class CheckpointRangeTests(unittest.TestCase):
         self.assertEqual(evaluation.checkpoint_steps(10, 100, 20),
                          [10000, 30000, 50000, 70000, 90000])
         self.assertEqual(evaluation.checkpoint_steps(10, 30, 10), [10000, 20000, 30000])
-        for values in ((10, 15, 10), (20, 10, 10), (10, 20, 0), (-10, 20, 10)):
+        self.assertEqual(evaluation.checkpoint_steps(10, 15, 10), [10000])
+        self.assertEqual(evaluation.checkpoint_steps(0, 2, 1), [0, 1000, 2000])
+        self.assertEqual(evaluation.checkpoint_steps(7, 7, 3), [7000])
+        # 覆盖 1k～10k 的每个整数间隔，且起止点均无需对齐到 10k。
+        for interval in range(1, 11):
+            with self.subTest(interval_k=interval):
+                steps = evaluation.checkpoint_steps(3, 37, interval)
+                self.assertEqual(steps[0], 3000)
+                self.assertTrue(all(b - a == interval * 1000 for a, b in zip(steps, steps[1:])))
+                self.assertLessEqual(steps[-1], 37000)
+                self.assertGreater(steps[-1] + interval * 1000, 37000)
+        for values in ((20, 10, 1), (1, 20, 0), (-1, 20, 1), (0, -1, 1),
+                       (1, 20, -1), (1, 20, 1.5), (1.5, 20, 1), (1, 20.5, 1)):
             with self.assertRaises(ValueError):
                 evaluation.checkpoint_steps(*values)
+
+    def test_integer_k_evaluation_for_both_stages(self):
+        # 用假评测器核查完整入口的权重选择、stage 透传和 CSV 步数，不加载模型。
+        for stage in (2, 3):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                checkpoints = root / "checkpoints"
+                checkpoints.mkdir()
+                for step in (1000, 4000, 7000):
+                    (checkpoints / f"model_{step}.pkl").touch()
+                commands = []
+
+                def fake_evaluator(command, check):
+                    commands.append(command)
+                    self.assertTrue(check)
+                    self.assertEqual(command[command.index("--stage") + 1], str(stage))
+                    destination = Path(command[command.index("--output_dir") + 1])
+                    (destination / "metrics_event_film_ablation_overall.csv").write_text(
+                        "mode,count,psnr_y,ssim_y,psnr_rgb,ssim_rgb,lpips,fid\n"
+                        "correct,3,25,0.8,23,0.7,0.2,12\n", encoding="utf-8")
+
+                output = root / "metrics"
+                with patch.object(evaluation.subprocess, "run", side_effect=fake_evaluator):
+                    evaluation.main([
+                        "--training_result_dir", str(root), "--start_k", "1", "--end_k", "8",
+                        "--interval_k", "3", "--output_dir", str(output),
+                        "--stage", str(stage), "--ablation_modes", "correct",
+                    ])
+                self.assertEqual([
+                    Path(command[command.index("--osediff_path") + 1]).name for command in commands
+                ], ["model_1000.pkl", "model_4000.pkl", "model_7000.pkl"])
+                with (output / "checkpoint_metrics.csv").open(newline="", encoding="utf-8") as handle:
+                    self.assertEqual([row["step"] for row in csv.DictReader(handle)], ["1000", "4000", "7000"])
 
     def test_missing_checkpoints_and_final_exclusion(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -72,7 +117,8 @@ class CheckpointRangeTests(unittest.TestCase):
                     writer = csv.DictWriter(handle, fieldnames=["mode", "count", *evaluation.METRICS])
                     writer.writeheader()
                     for mode in ("correct", "zero"):
-                        writer.writerow(dict(mode=mode, count=3, psnr=25, ssim=.8, lpips=.2, fid=12))
+                        writer.writerow(dict(mode=mode, count=3, psnr_y=25, ssim_y=.8,
+                                             psnr_rgb=23, ssim_rgb=.7, lpips=.2, fid=12))
                 if len(commands) == 2:
                     raise subprocess.CalledProcessError(1, command)
 
@@ -88,6 +134,51 @@ class CheckpointRangeTests(unittest.TestCase):
             self.assertEqual([row["step"] for row in rows], ["10000", "10000"])
             self.assertEqual([row["mode"] for row in rows], ["correct", "zero"])
             self.assertEqual(set(rows[0]), set(evaluation.FIELDS))
+
+    def test_outdoor_82k_to_100k_six_metrics(self):
+        # 此次部署的十个权重必须全部覆盖，且 RGB 列不能误写为 Y 的数值。
+        steps = evaluation.checkpoint_steps(82, 100, 2)
+        self.assertEqual(steps, list(range(82000, 100001, 2000)))
+        self.assertEqual(len(steps), 10)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoints = root / "checkpoints"
+            checkpoints.mkdir()
+            for step in steps:
+                (checkpoints / f"model_{step}.pkl").touch()
+
+            def fake_evaluator(command, check):
+                self.assertTrue(check)
+                self.assertEqual(command[command.index("--ablation_modes") + 1], "correct")
+                destination = Path(command[command.index("--output_dir") + 1])
+                (destination / "metrics_event_film_ablation_overall.csv").write_text(
+                    "mode,count,psnr_y,ssim_y,psnr_rgb,ssim_rgb,lpips,fid\n"
+                    "correct,2503,23,0.77,21,0.65,0.23,101\n", encoding="utf-8")
+
+            output = root / "metrics"
+            with patch.object(evaluation.subprocess, "run", side_effect=fake_evaluator):
+                evaluation.main(["--training_result_dir", str(checkpoints), "--start_k", "82",
+                                 "--end_k", "100", "--interval_k", "2", "--stage", "3",
+                                 "--output_dir", str(output), "--ablation_modes", "correct"])
+            self.assertEqual([p.name for p in output.iterdir()], ["checkpoint_metrics.csv"])
+            with (output / "checkpoint_metrics.csv").open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual([int(r["step"]) for r in rows], steps)
+            self.assertTrue(all(r["psnr_y"] != r["psnr_rgb"] and r["ssim_y"] != r["ssim_rgb"] for r in rows))
+            path = Path(directory) / "metrics.csv"
+            path.write_text("mode,count,psnr_y,ssim_y,psnr_rgb,ssim_rgb,lpips,fid\n"
+                            "correct,2503,23,0.77,21,0.65,0.23,101\n", encoding="utf-8")
+            row = evaluation.read_metrics(path, "model_82000.pkl", 82000, ["correct"])[0]
+            self.assertEqual(row["psnr_y"], 23)
+            self.assertEqual(row["psnr_rgb"], 21)
+            self.assertEqual(row["ssim_y"], .77)
+            self.assertEqual(row["ssim_rgb"], .65)
+            self.assertEqual(set(row), set(evaluation.FIELDS))
+            # 旧的四指标 CSV 缺少通道含义，必须拒绝，不能补零或复用 Y 值。
+            path.write_text("mode,count,psnr,ssim,lpips,fid\ncorrect,2503,23,.77,.23,101\n",
+                            encoding="utf-8")
+            with self.assertRaises(KeyError):
+                evaluation.read_metrics(path, "model_82000.pkl", 82000, ["correct"])
 
 
 if __name__ == "__main__":

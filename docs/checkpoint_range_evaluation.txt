@@ -1,16 +1,25 @@
-# 按 checkpoint 范围评测四项指标
+# 按 checkpoint 范围评测六项指标
 
-使用新入口 `test_event_film_lora_checkpoint_range.py`。原有
-`test_event_film_lora_osediff.py` 的代码和行为保持不变。
+使用入口 `test_event_film_lora_checkpoint_range.py`。Stage2/3 的普通测试、
+仅指标测试与范围测试共用 `my_utils/quality_metrics.py`，显式区分 Y 和 RGB。
 
-起点、终点、间隔的单位为 k，均须为 10 的整数倍，间隔必须大于 0。
+Stage 2 和 Stage 3 共用此入口，通过 `--stage 2` 或 `--stage 3` 选择。
+起点、终点、间隔的单位为 k（1k = 1000 步）：起止点须为非负整数，
+间隔须为正整数，支持 1k～10k 的任意整数 k 间隔，也保留更大间隔的用法。
+默认间隔仍为 10k；起点和终点无需是 10k 的整数倍。
+例如 `--start_k 1 --end_k 10 --interval_k 3` 依次评测
+`model_1000.pkl`、`model_4000.pkl`、`model_7000.pkl`、`model_10000.pkl`。
 例如 `--start_k 10 --end_k 100 --interval_k 20` 依次评测
 `model_10000.pkl`、`model_30000.pkl`、`model_50000.pkl`、
 `model_70000.pkl`、`model_90000.pkl`。终点仅在等差序列上时纳入。
 不会额外测试 `model_final.pkl`。
 
 默认测试 `correct,zero`，每个 checkpoint、每个事件模式输出一行总体
-PSNR、SSIM、LPIPS、FID，汇总到输出目录的 `checkpoint_metrics.csv`。
+PSNR-Y、SSIM-Y、PSNR-RGB、SSIM-RGB、LPIPS、FID，汇总到输出目录的 `checkpoint_metrics.csv`。
+CSV 指标列为 psnr_y、ssim_y、psnr_rgb、ssim_rgb、lpips、fid。
+Y/RGB 均在同一对 FP32 RGB 图像上计算，沿用原有 [-1,1] 裁剪后转 [0,1] 的口径；
+Y 显式使用 test_y_channel=True / ycbcr，RGB 使用 test_y_channel=False。
+旧 CSV 的 psnr/ssim 列已改为明确的通道列名，读取脚本需相应更新。
 CSV 另含 step、checkpoint 路径、mode 和样本数以标识结果。
 不保存增强图、输入图、GT 图、调制诊断、逐图或逐场景指标。
 FID 沿用原测试入口的整组图像算法及量化方式，临时图像会在计算后清理。
@@ -39,6 +48,10 @@ python test_event_film_lora_checkpoint_range.py \
 双 GPU 模式运行前设置 `CUDA_VISIBLE_DEVICES=0,1`；去掉 `--multi_gpu`
 可在单 GPU 上按模式顺序评测。普通 UNet LoRA 默认为 none，Event-LoRA 始终激活。
 模型配置参数应与待测 checkpoint 一致。
+上例改成 `--start_k 1 --end_k 100 --interval_k 1` 即每 1k 评测；
+`--interval_k 5` 即每 5k 评测。范围内必须已有对应的 `model_<步数>.pkl`，
+例如每 1k 测试时，训练需以 `--checkpointing_steps 1000` 或其他能覆盖
+所选步数的保存间隔生成权重；评测入口不会生成缺失的 checkpoint。
 
 开始推理前检查整个范围的文件，默认缺失任一文件就报告并停止。
 加入 `--skip_missing` 可跳过缺失文件。`--training_result_dir` 也可直接指向
@@ -50,4 +63,20 @@ python test_event_film_lora_checkpoint_range.py \
 并去掉 `--multi_gpu`。
 
 范围入口将其他参数传给新建的 `test_event_film_lora_metrics.py`，该文件复用
-原测试入口的模型参数解析及指标定义，强制只计算四项总体指标。
+原测试入口的模型参数解析及指标定义，强制只计算六项总体指标。
+
+## slpchen 室外 Stage3：82K–100K，每 2K
+
+解压 OSEDiff_idea8.zip，进入 OSEDiff_idea8，激活已有 OSEDiff 环境后运行：
+
+```bash
+bash test_scripts/test_outdoor_stage3_82k_100k_slpchen.sh
+```
+
+默认只测 correct（正确事件），单 GPU，CUDA_VISIBLE_DEVICES 可覆盖。
+依次测试 model_82000.pkl、model_84000.pkl、……、model_100000.pkl 共 10 个，
+缺任一权重会在启动前报错；不自动用 model_final.pkl 替代 100K。
+默认 rank=4、mod_channels=64、residual_cross_attn、普通 LoRA none、timestep=500、
+256-square 与 fp16；使用原数据集的测试中心裁剪及缩放。
+最终仅保留 checkpoint_metrics.csv、运行日志和脚本归档；FID 的临时 PNG 会清理。
+该脚本中的 slpchen 服务器路径须在目标平台上检查，本地打包不执行训练或推理。
