@@ -106,6 +106,8 @@ def event_edge_loss(pred, gt, events):
 
 def parse_args():
     parser = argparse.ArgumentParser()
+    from dataloaders.sdsd_preprocessing import add_sdsd_arguments
+    add_sdsd_arguments(parser)
     parser.add_argument("--stage", type=int, choices=[2, 3], default=2)
     parser.add_argument("--event_lora_targets", type=lambda value: parse_event_lora_targets(value, allow_auto=True), default="auto",
                         help="self-attention Event-LoRA projections: auto, none, all, or q,k,v,out subset; auto inherits Event checkpoint or uses v.")

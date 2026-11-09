@@ -82,6 +82,8 @@ class SDEEventFilmDataset(Dataset):
         self.return_raw_event_voxel = bool(
             getattr(args, "return_raw_event_voxel", False)
         )
+        from dataloaders.sdsd_preprocessing import find_sdsd_root
+        self.is_sdsd = find_sdsd_root(self.root_dir) is not None
         self.samples = self._scan_samples(self.root_dir)
         if not self.samples:
             raise RuntimeError(f"No SDE samples found under: {self.root_dir}")
@@ -100,6 +102,8 @@ class SDEEventFilmDataset(Dataset):
         # 无 GT 推理只用 low 的占位张量复用几何处理，绝不把它作为标签返回。
         normal_img = Image.open(sample.normal_path).convert("RGB") if sample.normal_path else low_img
         width, height = low_img.size
+        if self.is_sdsd and (low_img.size != (346, 260) or normal_img.size != low_img.size):
+            raise ValueError('Prepared SDSD requires paired 346x260 RGB images.')
 
         raw_or_voxel = self._load_event_for_sample(sample)
         if self.event_ablation_mode == "shuffled":
@@ -212,12 +216,19 @@ class SDEEventFilmDataset(Dataset):
                 mode="nearest",
             )[0]
         event = event.clone()
-        if event.numel() > 0:
-            event[:, 1] *= target_width / max(float(source_width), 1.0)
-            event[:, 2] *= target_height / max(float(source_height), 1.0)
+        if event.numel() > 0 and (source_width, source_height) != (target_width, target_height):
+            # 只缩放坐标，避免 int64 原地浮点乘法报错或损失时间戳精度。
+            event[:, 1] = event[:, 1].double() * (target_width / max(float(source_width), 1.0))
+            event[:, 2] = event[:, 2].double() * (target_height / max(float(source_height), 1.0))
         return event
 
     def _scan_samples(self, root_dir):
+        if self.is_sdsd:
+            from dataloaders.sdsd_preprocessing import scan_sdsd
+            rows = scan_sdsd(root_dir, getattr(self.args, 'sdsd_frame_policy', 'evlight_code'))
+            return [EventFilmSample(low_path=r['low_path'], normal_path=r['normal_path'],
+                                   scene_name=r['scene'], frame_index=r['index'],
+                                   split_event_path=r['event_path']) for r in rows]
         samples = []
         for scene_name in sorted(os.listdir(root_dir)):
             scene_dir = os.path.join(root_dir, scene_name)
@@ -288,6 +299,9 @@ class SDEEventFilmDataset(Dataset):
             else:
                 event = arr
         data.close()
+        if self.is_sdsd:
+            from dataloaders.sdsd_preprocessing import validate_raw_events
+            validate_raw_events(event)
         if isinstance(event, np.ndarray) and event.ndim == 3:
             # 已经是 voxel 的情况，支持 [C,H,W] 或 [H,W,C]。
             event_t = torch.from_numpy(event).float()
@@ -332,7 +346,10 @@ class SDEEventFilmDataset(Dataset):
             left = random.randint(0, width - crop_w)
             do_flip = random.random() > 0.5
         else:
-            crop_size = min(height, width)
+            # SDSD 按 EvLight 直接中心裁 image_size；SDE 保持原中心方形再缩放。
+            crop_size = self.image_size if self.is_sdsd else min(height, width)
+            if crop_size > min(height, width):
+                raise ValueError('Test crop exceeds image dimensions.')
             top = (height - crop_size) // 2
             left = (width - crop_size) // 2
             crop_h = crop_w = crop_size

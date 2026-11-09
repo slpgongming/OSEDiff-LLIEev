@@ -113,6 +113,8 @@ zyx111
   SD-2-1-base: /public/home/zyx111/Chen_Project/PretrainedModel/stable-diffusion-2-1-base
   train: /public/home/zyx111/Chen_Project/dataset/SDE_dataset/SDE_indoor/sde_in_release/train
   test:  /public/home/zyx111/Chen_Project/dataset/SDE_dataset/SDE_indoor/sde_in_release/test
+  SDSD root: /public/home/zyx111/Chen_Project/dataset/SDSD_EvLight_346x260
+  文件结构与 D:\datasets\SDSD_EvLight_346x260 相同：indoor|outdoor/train|test/pair*/low、normal；保留根目录 manifest.jsonl 与 preparation_summary.json。
 
 whb
   SD-2-1-base: /public/home/whb/Chen_Project/PretrainedModel/stable-diffusion-2-1-base
@@ -249,6 +251,8 @@ Event-LoRA 目标选择与 checkpoint 规则：
 - 结构头 H0/H1 训练见 `docs/idea8_structure_training.txt`：默认 `smooth_l1` 保留原损失；显式 `region_balanced` 按每样本/尺度分别平均 GT 平坦、弱边缘、强边缘区域，跳过空区域。阈值 0.05/0.2 仅为待确认初值，正式对照前固定相同阈值。保存 last/best，结构阶段统一按区域平衡验证 MAE 选模，置信度阶段按验证 MSE，并记录逐尺度/逐场景误差、偏差、平坦区响应和边缘匹配。续训继承并核验监督/选模配置及历史 best；旧权重续训明确开启新的选择窗口。新增验证通信必须位于不等长循环之外。本次不含全分辨率架构改动。
 
 ## 代码开发要求
+
+事件图像加载器通过根目录 manifest 自动识别已准备的 SDSD-EvLight（indoor|outdoor/train|test）。迁移数据时保留根目录 manifest.jsonl 和 preparation_summary.json。训练/测试一致使用 --sdsd_frame_policy all、evlight_code（默认，[3:-2]，每场景去掉前3帧和后2帧）或 evlight_readme（[3:-3]）。SDSD 测试图像与事件直接中心裁剪到 image_size；SDE 保持已有预处理。见 docs/sdsd_preprocessing.txt 与 scripts/prepare_sdsd.py。E-SFR 固定时间窗引导不能将帧编号文件名作为物理时间戳。
 
 本项目后续开发优先级：
 

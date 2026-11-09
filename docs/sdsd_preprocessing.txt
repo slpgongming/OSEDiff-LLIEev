@@ -1,0 +1,50 @@
+SDSD-EvLight 346×260 数据预处理
+
+输入是已准备的数据，不是原始 SDSD 视频：
+SDSD_EvLight_346x260/
+  manifest.jsonl
+  preparation_summary.json
+  indoor|outdoor/train|test/pair*/low/0000.png、0000.npz
+  indoor|outdoor/train|test/pair*/normal/0000.png
+
+1. 校验及导出筛选索引（不复制或修改源数据）
+在项目根目录、已安装 numpy/Pillow 的 osediff 环境执行：
+python scripts/prepare_sdsd.py --root D:/datasets/SDSD_EvLight_346x260 --output diagnostics/sdsd_preprocessing --check-content sample
+
+sample 解码每个场景的首个保留帧；all 解码全部保留样本；none 只校验完整目录和配对。
+--check-hashes 额外对全部保留文件核对 manifest 中的 SHA-256。
+输出四份相对路径 JSONL 索引和 summary.json，可迁移服务器。
+本脚本不重新缩放图像，不重新生成或重切事件，不修改 manifest。
+
+2. 在线预处理
+现有 SDEEventFilmDataset 自动识别上述目录和 manifest，因此 Stage2/3、REDF 的现有入口可直接使用。
+训练设置 --train_data_root D:/datasets/SDSD_EvLight_346x260/indoor/train
+Stage2/3、REDF 测试设置 --input_image D:/datasets/SDSD_EvLight_346x260/indoor/test
+室外对应替换 indoor 为 outdoor。复制服务器时必须保留根目录的 manifest.jsonl、preparation_summary.json 和目录层次。
+
+新增 --sdsd_frame_policy all|evlight_code|evlight_readme：
+all：保留全部帧，与用户准备的数据一致。
+evlight_code（默认）：每场景按 [3:-2] 保留，即去掉开头3帧和末尾2帧；RGB、GT、事件同步筛选，源文件不删除。
+evlight_readme：每场景按 [3:-3] 保留，匹配 README 的首尾各三帧说明。
+训练和测试应明确使用相同规则；校验脚本使用对应 --frame-policy，不会自动更改训练参数。
+
+全部帧数：室内 train 7778/test 1481，室外 train 13690/test 2676。
+evlight_code：室内 train 7488/test 1421，室外 train 13355/test 2611。
+evlight_readme：室内 train 7430/test 1409，室外 train 13288/test 2598。
+
+RGB、GT、事件共享训练随机裁剪和翻转；测试直接中心裁剪 image_size（默认256），不做260→256缩放。
+事件使用 int64 [t,x,y,p]，在减去起始时间后计算时间bin，0极性映射为-1。
+沿用模型的5-bin有符号累积、cLoRA与RGB-event两个归一化视图，支持已有有效bin设置。
+空事件输出零体素；缺失事件文件、错配、乱序时间、坐标越界或非法极性直接报错。
+这复用的是 OSEDiff 模型事件表示，并非 EvLight 默认32-bin模型输入的逐项复现。
+
+当前接入范围为事件图像路径。Stage1 RGB-only 加载器未接入上述帧筛选/测试裁剪规则。
+E-SFR 结构阶段若使用固定时间窗，不能将这里的帧编号直接当作物理时间；需另行校验事件时钟映射。
+续训时保持 sdsd_frame_policy、数据根路径、划分、image_size 与原运行一致。
+
+zyx111 账号数据路径
+根目录：/public/home/zyx111/Chen_Project/dataset/SDSD_EvLight_346x260
+文件结构与本地 D:\datasets\SDSD_EvLight_346x260 相同。
+室内训练：/public/home/zyx111/Chen_Project/dataset/SDSD_EvLight_346x260/indoor/train
+室内测试：/public/home/zyx111/Chen_Project/dataset/SDSD_EvLight_346x260/indoor/test
+室外将 indoor 替换为 outdoor。

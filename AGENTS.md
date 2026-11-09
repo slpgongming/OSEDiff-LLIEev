@@ -113,6 +113,8 @@ zyx111
   SD-2-1-base: /public/home/zyx111/Chen_Project/PretrainedModel/stable-diffusion-2-1-base
   train: /public/home/zyx111/Chen_Project/dataset/SDE_dataset/SDE_indoor/sde_in_release/train
   test:  /public/home/zyx111/Chen_Project/dataset/SDE_dataset/SDE_indoor/sde_in_release/test
+  SDSD root: /public/home/zyx111/Chen_Project/dataset/SDSD_EvLight_346x260
+  Layout matches D:\datasets\SDSD_EvLight_346x260: indoor|outdoor/train|test/pair*/low,normal; retain root manifest.jsonl and preparation_summary.json.
 
 whb
   SD-2-1-base: /public/home/whb/Chen_Project/PretrainedModel/stable-diffusion-2-1-base
@@ -249,6 +251,8 @@ Event-LoRA target selection and checkpoint rules:
 - Structure-head H0/H1 training is documented in `docs/idea8_structure_training.txt`: default `smooth_l1` preserves the old loss; explicit `region_balanced` averages flat/weak/strong GT regions per sample/scale and skips empty regions. Threshold defaults 0.05/0.2 are provisional, not claimed as fitted values; lock common thresholds before formal comparisons. Save last/best, use common region-balanced validation MAE for structure selection and validation MSE for confidence selection, and log per-scale/per-scene errors, bias, flat response and edge matching. Resume inherits and verifies supervision/selection metadata and historical best; legacy resumes start an explicit new selection window. Keep all new validation collectives outside uneven loops. No full-resolution architecture change is included.
 
 ## Code Development Requirements
+
+Prepared SDSD-EvLight data is supported by the event-image loader via root manifest detection (indoor|outdoor/train|test). Keep the root manifest.jsonl and preparation_summary.json when moving data. Use --sdsd_frame_policy all, evlight_code (default, [3:-2], dropping the first 3 and last 2 frames per scene), or evlight_readme ([3:-3]) consistently for train/test. SDSD test images/events are center-cropped directly to image_size; SDE keeps its existing preprocessing. See docs/sdsd_preprocessing.txt and scripts/prepare_sdsd.py. Do not treat frame-number filenames as physical timestamps for fixed-window E-SFR guidance.
 
 Priority order for future development:
 

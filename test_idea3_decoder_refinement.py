@@ -38,6 +38,8 @@ def parse_experiments(value):
 
 def build_parser(include_experiments=True):
     parser = argparse.ArgumentParser()
+    from dataloaders.sdsd_preprocessing import add_sdsd_arguments
+    add_sdsd_arguments(parser)
     parser.add_argument("--input_image", required=True)
     parser.add_argument("--output_dir", required=True)
     parser.add_argument("--pretrained_model_name_or_path", required=True)

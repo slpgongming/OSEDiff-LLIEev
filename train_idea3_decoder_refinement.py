@@ -68,6 +68,8 @@ def load_checkpoint_file(path):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser()
+    from dataloaders.sdsd_preprocessing import add_sdsd_arguments
+    add_sdsd_arguments(parser)
     parser.add_argument("--pretrained_model_name_or_path", required=True)
     parser.add_argument("--train_data_root", required=True)
     parser.add_argument("--stage1_checkpoint", required=True)
