@@ -236,6 +236,11 @@ Event-LoRA 目标选择与 checkpoint 规则：
 - 缺少 targets 元信息的旧 checkpoint 按 V-only 解释，并核对实际权重键；旧 V 共享头键名保持不变。
 - Stage 2 刚构建完成后应做 zero-init consistency check：Stage 1 输出与 Stage 2 未训练输出应几乎一致。
 
+### Stage 2/3 训练稳定性与续训
+
+- 调制增量及其空间 TV 必须保留到事件头的梯度。只要 `--lambda_mod` 或 `--lambda_smooth` 非零，训练入口就拒绝 `--gradient_checkpointing`。事件残差注意力中的注意力打分、softmax 和对 V 的加权运算使用 FP32。
+- 恢复优化器要求权重标记为 `event_regularization_mode=differentiable_delta_and_head_l2_v2`。旧版或无标记权重请用 `--init_from_event_checkpoint` 在新输出目录初始化；新目标的训练梯度已改变。输入、输出、损失以及 BF16/FP32 梯度出现非有限值时，所有 rank 会停止。FP16 梯度溢出按 optimizer 独立、各 rank 一致地跳步：累积结束后解缩放和裁剪，分别更新正常 optimizer，最后只更新一次共享 scaler；仅推进成功更新对应的 scheduler，保存/恢复 scaler 及 AMP 计数。旧权重缺少 scaler 状态时告警并从新 scale 开始。排查失败时先核查首次报错的 step、rank、张量及样本。见 `docs/event_training_stability.txt`。
+
 ## idea8 事件结构驱动的特征修正
 
 - 当前实现与启动方式见 `docs/idea8_structure_dps.txt`。ESG 专用代码已移除；7 个历史 baseline wrapper 已迁入 idea8 入口，关闭纠错，并保留普通 LoRA `down,mid,up`。

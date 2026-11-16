@@ -14,11 +14,42 @@ checkpoint 标记 differentiable_delta_and_head_l2_v2。旧版本（或未标记
 这不保证此前投影层/其他网络层永不溢出，因此仍需数值检查。
 
 训练检查输入、GT、事件、输出图像、latent、各损失、生成器/regularizer
-梯度及解缩放后的梯度范数。发现非有限值时通过全卡归约让所有 rank 报错，
-异常包含阶段、step、rank、本地异常项与样本路径，不再静默训练 NaN。
-采用严格终止策略，AMP 缩放梯度溢出也会停止，而不是等待 GradScaler 跳步恢复。
-新增 grad/generator_norm 日志记录裁剪前、解缩放后的范数。
+梯度及解缩放后的梯度范数。输入、输出和损失非有限时仍通过全卡归约共同
+终止；BF16/FP32 的非有限梯度同样严格终止。异常保留阶段、step、rank、
+本地异常项及样本路径。
+
+FP16 采用 PyTorch 多优化器 AMP 顺序：所有 backward 和累积 micro-batch
+保持同一 scale；完整有效 batch 结束后，每个 optimizer 单独 unscale_，
+检查梯度并裁剪，再分别 scaler.step，全部处理完后只调用一次 update。
+绕过 AcceleratedOptimizer.step 的隐式 update，避免两个优化器使 scale
+增长速度翻倍。optimizer 参数集合必须互斥；generator/regularizer 独立跳步，
+同一 optimizer 的跳步决定在各 rank 一致；跳步时不推进对应 LR scheduler。
+
+跨卡发现溢出或裁剪范数非有限时，公开的 scaler state_dict/load_state_dict
+接口将所有 rank 的 scale 统一回退一次并将增长计数归零；不读取或修改
+GradScaler 私有 found_inf 状态。异常梯度在有效 batch 结束后清空。
+global_step 继续表示已处理的有效 batch 数，包含跳步；实际成功更新数单独记录。
+
+日志：amp/scale_before、amp/loss_scale、amp/generator_overflow、
+amp/regularizer_overflow，以及各 optimizer 的 *_updates / *_skipped_steps。
+grad/generator_norm 和 grad/regularizer_norm 为解缩放、裁剪前的有限范数；
+非有限范数不作为标量上传，用 overflow 标志及告警说明，避免曲线出现 NaN 点。
+终端每十步同时打印 scale 和累计跳步数，每次溢出另打印 optimizer/rank 告警。
+
+定期及最终 checkpoint 均保存 scaler_state_dict 和
+additional_info.amp_training_state（成功/跳步/尝试次数）。同精度 resume
+恢复 scaler 的 scale、增长计数及 optimizer 计数。旧 checkpoint 缺少 scaler
+时明确告警并从默认 scale 开始；历史严格终止版本的已完成步数记为成功更新。
+BF16/FP32 不启用 scaler；切换精度时不恢复旧 FP16 scaler。
+该补丁不补存历史 RNG 或 epoch 内 batch 位置，resume 不声称逐 batch 完全复现。
+
+官方参考（与服务器 PyTorch 2.0 对应）：
+https://docs.pytorch.org/docs/2.0/notes/amp_examples.html#working-with-multiple-models-losses-and-optimizers
+https://docs.pytorch.org/docs/2.0/notes/amp_examples.html#gradient-accumulation
 
 测试：python -m unittest tests.test_event_training_stability tests.test_event_lora_targets
 覆盖五种变体的独立 mod/smooth 梯度、冻结参数、缓存生命周期、FP16 大值
 点积回归、有限值/NaN/Inf 分支，以及 CPU Gloo 双进程一致失败。
+AMP 测试：python -m unittest discover -s tests -p test_training_amp.py -v
+覆盖真实 FP16 backward 溢出及恢复、每有效 batch 一次增长、独立跳步和 LR、
+梯度累积、范数溢出、旧权重告警、scaler 恢复连续性和 CPU Gloo 跨卡一致跳步。

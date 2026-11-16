@@ -19,6 +19,7 @@ from dataloaders.sde_event_film_dataset import SDEEventFilmDataset
 from models.event_lora_utils import collect_event_lora_regularization, clear_event_feats_for_all_event_lora
 from models.event_film_lora import parse_event_lora_targets
 from models.training_finite_checks import require_finite
+from models.training_amp import MultiOptimizerAMP
 from models.event_lora_utils import iter_event_lora_modules
 from osediff_event_film import (
     OSEDiffEventFiLMGen,
@@ -32,6 +33,52 @@ def setup_wandb_ssl_bypass():
     # 远程 Linux 服务器可能有自签证书问题；必须在 tracker 初始化前设置。
     os.environ.setdefault("WANDB_INSECURE", "true")
     os.environ.setdefault("WANDB_INSECURE_DISABLE_SSL", "true")
+
+
+def initialize_training_tracker(accelerator, args, logging_dir, tracker_config):
+    """仅全局主进程创建实验；SwanLab 直接接 SDK，兼容旧版 Accelerate。"""
+    if not accelerator.is_main_process:
+        return
+    if args.report_to == "swanlab":
+        try:
+            import swanlab
+        except ImportError as exc:
+            raise ImportError("SwanLab logging requires: python -m pip install swanlab") from exc
+        swanlab.init(
+            project=args.tracker_project_name,
+            experiment_name=args.swanlab_run_name,
+            config=tracker_config,
+            logdir=str(Path(logging_dir) / "swanlog"),
+        )
+        return
+    init_kwargs = {}
+    if "wandb" in args.report_to or args.report_to == "all":
+        try:
+            import wandb
+            init_kwargs["wandb"] = {"settings": wandb.Settings(insecure_disable_ssl=True)}
+            if args.wandb_run_name:
+                init_kwargs["wandb"]["name"] = args.wandb_run_name
+        except Exception:
+            init_kwargs = {}
+    accelerator.init_trackers(args.tracker_project_name, config=tracker_config, init_kwargs=init_kwargs)
+
+
+def log_training_metrics(accelerator, args, values, step):
+    """保持原指标名与真实 global_step；其他 rank 不重复上传。"""
+    if not accelerator.is_main_process:
+        return
+    if args.report_to == "swanlab":
+        import swanlab
+        swanlab.log(values, step=step)
+    else:
+        accelerator.log(values, step=step)
+
+
+def finish_training_tracker(accelerator, args):
+    """训练结束时刷新 SwanLab 数据，随后保留 Accelerate 的结束处理。"""
+    if accelerator.is_main_process and args.report_to == "swanlab":
+        import swanlab
+        swanlab.finish()
 
 
 def parse_timestep_spec(value):
@@ -239,6 +286,8 @@ def parse_args():
     parser.add_argument("--tracker_project_name", type=str, default="event_film_lora_osediff")
     parser.add_argument("--wandb_run_name", type=str, default=None,
         help="Optional W&B run name. If omitted, W&B will auto-generate a run name.")
+    parser.add_argument("--swanlab_run_name", type=str, default=None,
+        help="SwanLab experiment name when --report_to swanlab is selected.")
     parser.add_argument("--logging_dir", type=str, default="logs")
     parser.add_argument("--allow_tf32", action="store_true")
     parser.add_argument("--enable_xformers_memory_efficient_attention", action="store_true")
@@ -276,7 +325,7 @@ def main(args):
     accelerator = Accelerator(
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
-        log_with=args.report_to,
+        log_with=None if args.report_to == "swanlab" else args.report_to,
         project_config=accelerator_project_config,
         kwargs_handlers=[ddp_kwargs],
     )
@@ -456,18 +505,25 @@ def main(args):
                 except Exception as exc:
                     raise RuntimeError(f"[Resume] Cannot restore {label} state; optimizer groups must match: {exc}") from exc
 
+    # 共享一个 GradScaler；optimizer wrapper 的各自 update 由统一 AMP 控制器接管。
+    active_optimizers = {"generator": optimizer}
+    active_schedulers = {"generator": lr_scheduler}
+    if args.lambda_vsd_lora > 0:
+        active_optimizers["regularizer"] = optimizer_reg
+        active_schedulers["regularizer"] = lr_scheduler_reg
+    amp_steps = MultiOptimizerAMP(
+        accelerator, active_optimizers, active_schedulers, args.max_grad_norm,
+        set_grads_to_none=args.set_grads_to_none,
+        parameter_names={id(p): f"{label}.{name}"
+                         for label, model in (("generator", model_gen), ("regularizer", model_reg))
+                         for name, p in model.named_parameters()},
+    )
+    if resume_checkpoint is not None and not args.resume_ignore_mismatch:
+        amp_steps.restore(resume_checkpoint, fallback_step=global_step)
+
     if accelerator.is_main_process:
         tracker_config = {k: str(v) if isinstance(v, tuple) else v for k, v in vars(args).items()}
-        init_kwargs = {}
-        if "wandb" in args.report_to or args.report_to == "all":
-            try:
-                import wandb
-                init_kwargs["wandb"] = {"settings": wandb.Settings(insecure_disable_ssl=True)}
-                if args.wandb_run_name:
-                    init_kwargs["wandb"]["name"] = args.wandb_run_name
-            except Exception:
-                init_kwargs = {}
-        accelerator.init_trackers(args.tracker_project_name, config=tracker_config, init_kwargs=init_kwargs)
+        initialize_training_tracker(accelerator, args, logging_dir, tracker_config)
         logging.info("=" * 60)
         for k, v in sorted(vars(args).items()):
             logging.info(f"{k}: {v}")
@@ -545,30 +601,14 @@ def main(args):
                 clear_event_feats_for_all_event_lora(accelerator.unwrap_model(model_gen).unet)
                 for _, module in iter_event_lora_modules(accelerator.unwrap_model(model_gen).unet):
                     module.clear_regularization_cache()
-                require_finite(accelerator, ((n, p.grad) for n, p in model_gen.named_parameters() if p.requires_grad),
-                               phase="generator_gradient", step=global_step + 1, batch=batch)
-                if accelerator.sync_gradients:
-                    grad_norm = accelerator.clip_grad_norm_([p for g in optimizer.param_groups for p in g["params"]], args.max_grad_norm)
-                    require_finite(accelerator, [("grad_norm", grad_norm)],
-                                   phase="generator_unscaled_norm", step=global_step + 1, batch=batch)
-                optimizer.step()
-                lr_scheduler.step()
-                optimizer.zero_grad(set_to_none=args.set_grads_to_none)
-
                 if args.lambda_vsd_lora > 0:
                     accelerator.backward(loss_d)
                     clear_event_feats_for_all_event_lora(accelerator.unwrap_model(model_reg).unet_update)
                     for _, module in iter_event_lora_modules(accelerator.unwrap_model(model_reg).unet_update):
                         module.clear_regularization_cache()
-                    require_finite(accelerator, ((n, p.grad) for n, p in reg_runner.named_parameters() if p.requires_grad),
-                                   phase="regularizer_gradient", step=global_step + 1, batch=batch)
-                    if accelerator.sync_gradients:
-                        reg_grad_norm = accelerator.clip_grad_norm_([p for p in reg_runner.parameters() if p.requires_grad], args.max_grad_norm)
-                        require_finite(accelerator, [("grad_norm", reg_grad_norm)],
-                                       phase="regularizer_unscaled_norm", step=global_step + 1, batch=batch)
-                    optimizer_reg.step()
-                    lr_scheduler_reg.step()
-                    optimizer_reg.zero_grad(set_to_none=args.set_grads_to_none)
+                # 所有 backward 使用相同 scale；完整累积结束才解缩放、裁剪及独立跳步。
+                if accelerator.sync_gradients:
+                    amp_logs = amp_steps.step(step=global_step + 1, batch=batch)
 
             if accelerator.sync_gradients:
                 now = time.time()
@@ -585,7 +625,6 @@ def main(args):
                         "time/s_per_step": s_per_step,
                         "time/eta_seconds": eta_seconds,
                         "loss/total": loss.detach().item(),
-                        "grad/generator_norm": grad_norm.detach().item(),
                         "loss/l2": loss_l2.detach().item(),
                         "loss/lpips": loss_lpips.detach().item(),
                         "loss/edge": loss_edge.detach().item(),
@@ -594,6 +633,7 @@ def main(args):
                         "loss/vsd": loss_kl.detach().item(),
                         "loss/regularizer_diff": loss_d.detach().item(),
                     }
+                    logs.update(amp_logs)
                     logs.update({f"event_lora/{k}": v for k, v in debug_stats.items()})
                     logs["event_lora/variant_id"] = {
                         "film_affine": 0,
@@ -607,10 +647,13 @@ def main(args):
                         "loss": f"{logs['loss/total']:.4f}",
                         "eta": format_duration(eta_seconds),
                     })
-                    accelerator.log(logs, step=global_step)
+                    log_training_metrics(accelerator, args, logs, step=global_step)
                     if global_step % 10 == 0:
                         logging.info(
                             f"step={global_step} | loss={logs['loss/total']:.6f} | "
+                            f"scale={logs['amp/loss_scale']:g} | "
+                            f"skipped(gen/reg)={logs['amp/generator_skipped_steps']}/"
+                            f"{logs.get('amp/regularizer_skipped_steps', 0)} | "
                             f"elapsed={format_duration(elapsed)} | eta={format_duration(eta_seconds)}"
                         )
                     if global_step % args.checkpointing_steps == 0:
@@ -621,6 +664,7 @@ def main(args):
                             lr_scheduler=lr_scheduler,
                             optimizer_reg=optimizer_reg,
                             lr_scheduler_reg=lr_scheduler_reg,
+                            scaler=amp_steps.scaler,
                             global_step=global_step,
                             epoch=epoch,
                             stage=args.stage,
@@ -629,6 +673,7 @@ def main(args):
                                 "regularizer_train_timestep": args.regularizer_train_timestep,
                             },
                             additional_info={
+                                "amp_training_state": amp_steps.state_dict(),
                                 "reg_checkpoint": accelerator.unwrap_model(model_reg).checkpoint_state(),
                                 "event_active_bins": {
                                     "clora": args.clora_event_active_bins,
@@ -656,6 +701,7 @@ def main(args):
             lr_scheduler=lr_scheduler,
             optimizer_reg=optimizer_reg,
             lr_scheduler_reg=lr_scheduler_reg,
+            scaler=amp_steps.scaler,
             global_step=global_step,
             epoch=epoch,
             stage=args.stage,
@@ -664,6 +710,7 @@ def main(args):
                 "regularizer_train_timestep": args.regularizer_train_timestep,
             },
             additional_info={
+                "amp_training_state": amp_steps.state_dict(),
                 "reg_checkpoint": accelerator.unwrap_model(model_reg).checkpoint_state(),
                 "event_active_bins": {
                     "clora": args.clora_event_active_bins,
@@ -673,6 +720,7 @@ def main(args):
             },
         )
         logging.info(f"[Final] Saved: {final_path}")
+    finish_training_tracker(accelerator, args)
     accelerator.end_training()
 
 

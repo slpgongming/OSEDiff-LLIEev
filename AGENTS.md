@@ -236,6 +236,11 @@ Event-LoRA target selection and checkpoint rules:
 - V-only checkpoints without target metadata are interpreted as legacy `v`. Key evidence must agree with the declared target set. The historical V shared-head state keys remain unchanged.
 - After building Stage 2, run a zero-init consistency check: Stage 1 output and untrained Stage 2 output should be nearly identical.
 
+### Stage 2/3 training stability and resume
+
+- Keep the modulation delta and its spatial TV connected to the event head. If either `--lambda_mod` or `--lambda_smooth` is nonzero, the trainer rejects `--gradient_checkpointing`. The attention score, softmax and weighted-value operations in the event residual attention path use FP32.
+- Optimizer resume requires `event_regularization_mode=differentiable_delta_and_head_l2_v2`. For older or unmarked weights, use `--init_from_event_checkpoint` and a fresh output directory; the new objective has different gradients. Nonfinite inputs, outputs or losses, and BF16/FP32 nonfinite gradients stop all ranks. FP16 gradients use per-optimizer, rank-consistent overflow skipping: unscale/clip at the accumulation boundary, step each healthy optimizer, then update the shared scaler once. Advance only successful optimizers' schedulers; save/restore scaler state and AMP counters. Old checkpoints without scaler state resume with a warning and a fresh scale. Inspect the first reported step, rank, tensor and sample when diagnosing failure. See `docs/event_training_stability.txt`.
+
 ## idea8 Event-Structure Feature Guidance
 
 - See `docs/idea8_structure_dps.txt` for the current implementation and runnable workflow. ESG-only code has been removed; the seven historical baseline wrappers now use the idea8 entry with guidance disabled and preserve ordinary LoRA `down,mid,up`.
