@@ -78,6 +78,22 @@ class StabilityTests(unittest.TestCase):
                     self.assertIsNone(layer.last_z_delta)
                     self.assertEqual(layer.last_aux, {})
 
+    def test_mod_regularization_can_be_skipped_without_changing_smooth_loss(self):
+        cfg = EventLoRAConfig(variant="film_affine", rank=2, mod_channels=8,
+                              zero_init_last=False)
+        layer = SpatialRGBEventLoRALinear(nn.Linear(6, 6), cfg, {"4": 3})
+        layer.set_event_feats({"4": torch.randn(1, 3, 4, 4)})
+        layer(torch.randn(1, 16, 6))
+        full_smooth, full_mod = collect_event_lora_regularization(nn.Sequential(layer), "cpu")
+        smooth_only, disabled_mod = collect_event_lora_regularization(
+            nn.Sequential(layer), "cpu", compute_mod=False)
+        disabled_smooth, mod_only = collect_event_lora_regularization(
+            nn.Sequential(layer), "cpu", compute_smooth=False)
+        torch.testing.assert_close(smooth_only, full_smooth)
+        torch.testing.assert_close(mod_only, full_mod)
+        self.assertEqual(disabled_mod.item(), 0)
+        self.assertEqual(disabled_smooth.item(), 0)
+
     def test_large_finite_qk_under_autocast(self):
         device = "cuda" if torch.cuda.is_available() else "cpu"
         core = WindowRGBEventCrossAttentionCore(2, 3, dim=8, num_heads=2, window_size=4).to(device)

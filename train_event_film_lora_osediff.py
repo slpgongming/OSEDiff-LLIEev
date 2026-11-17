@@ -266,7 +266,8 @@ def parse_args():
     parser.add_argument("--lambda_lpips", type=float, default=1.0)
     parser.add_argument("--lambda_edge", type=float, default=0.05)
     parser.add_argument("--lambda_smooth", type=float, default=0.001)
-    parser.add_argument("--lambda_mod", type=float, default=0.001)
+    parser.add_argument("--lambda_mod", type=float, default=0.0,
+                        help="Optional modulation regularization weight; 0 disables mod loss.")
     parser.add_argument("--lambda_vsd", type=float, default=0.0)
     parser.add_argument("--lambda_vsd_lora", type=float, default=0.0)
     parser.add_argument("--cfg_vsd", type=float, default=7.5)
@@ -559,10 +560,15 @@ def main(args):
                 loss_l2 = F.mse_loss(x_pred.float(), x_tgt.float(), reduction="mean") * args.lambda_l2
                 loss_lpips = net_lpips(x_pred.float(), x_tgt.float()).mean() * args.lambda_lpips
                 loss_edge = event_edge_loss(x_pred.float(), x_tgt.float(), events.float()) * args.lambda_edge
-                smooth_reg, mod_reg = collect_event_lora_regularization(
-                    accelerator.unwrap_model(model_gen).unet,
-                    device=x_src.device,
-                )
+                if args.lambda_smooth != 0 or args.lambda_mod != 0:
+                    smooth_reg, mod_reg = collect_event_lora_regularization(
+                        accelerator.unwrap_model(model_gen).unet,
+                        device=x_src.device,
+                        compute_smooth=args.lambda_smooth != 0,
+                        compute_mod=args.lambda_mod != 0,
+                    )
+                else:
+                    smooth_reg = mod_reg = x_pred.new_zeros((), dtype=torch.float32)
                 loss_smooth = smooth_reg * args.lambda_smooth
                 loss_mod = mod_reg * args.lambda_mod
                 loss = loss_l2 + loss_lpips + loss_edge + loss_smooth + loss_mod

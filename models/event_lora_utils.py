@@ -292,8 +292,8 @@ def _total_variation(x):
     return loss
 
 
-def collect_event_lora_regularization(unet, device):
-    """可反传的调制增量平方/TV，加事件头 L2；保留原有聚合尺度。"""
+def collect_event_lora_regularization(unet, device, *, compute_mod=True, compute_smooth=True):
+    """按需计算调制增量平方/TV与事件头 L2；保留原有聚合尺度。"""
     smooth = torch.zeros((), device=device)
     mod = torch.zeros((), device=device)
     count = 0
@@ -302,8 +302,10 @@ def collect_event_lora_regularization(unet, device):
         z_delta = module.last_z_delta
         if z_delta is not None:
             z_delta = z_delta.to(device=device, dtype=torch.float32)
-            mod = mod + z_delta.pow(2).mean()
-            smooth = smooth + _total_variation(z_delta)
+            if compute_mod:
+                mod = mod + z_delta.pow(2).mean()
+            if compute_smooth:
+                smooth = smooth + _total_variation(z_delta)
             count += 1
         # residual variant 的共享头只计一次；其他 variant 使用独立 modulator。
         head = (module.shared_residual_heads if hasattr(module, "shared_residual_heads")
@@ -313,7 +315,8 @@ def collect_event_lora_regularization(unet, device):
                 if id(param) in seen:
                     continue
                 seen.add(id(param))
-                mod = mod + param.float().pow(2).mean()
+                if compute_mod:
+                    mod = mod + param.float().pow(2).mean()
                 count += 1
     if count:
         smooth = smooth / count
