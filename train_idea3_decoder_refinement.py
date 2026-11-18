@@ -82,6 +82,8 @@ def parse_args(argv=None):
     parser.add_argument("--output_dir", required=True)
 
     parser.add_argument("--rgb_event_pretrained_root", default=None)
+    parser.add_argument("--refinement_encoder", choices=("hdrev", "idea9"), default="hdrev")
+    parser.add_argument("--pair_decoder_across_encoders", action="store_true")
     parser.add_argument("--rgb_event_encoder_i_path", default=None)
     parser.add_argument("--rgb_event_encoder_e_path", default=None)
     parser.add_argument("--rgb_event_fusion_path", default=None)
@@ -207,6 +209,11 @@ def parse_args(argv=None):
     parser.add_argument("--h1_guidance_trust_radius", type=float, default=0.03)
     parser.add_argument("--h1_min_confidence", type=float, default=0.25)
     args = parser.parse_args(argv)
+    if args.refinement_encoder == "idea9" and (
+        args.h1_structure_checkpoint or args.decoder_refinement_variant != "legacy_fused"
+        or args.rgb_event_active_bins != 5 or args.event_bins != 5 or args.refinement_fusion_mode != "both"
+    ):
+        parser.error("idea9 Stage4 requires five bins, both modalities, legacy_fused decoder and no H1.")
     if args.resume_from_checkpoint and args.decoder_refinement_init_checkpoint:
         parser.error("Use resume or decoder refinement initialization, not both.")
     if args.h1_decoder_path == 'full_refinement' and not args.h1_structure_checkpoint:
@@ -302,7 +309,7 @@ def save_checkpoint(
     output_path = os.path.join(checkpoint_dir, filename)
     unwrapped = accelerator.unwrap_model(model)
     unwrapped.save_model(
-        output_path,
+        output_path + ".tmp",
         optimizer=optimizer,
         lr_scheduler=lr_scheduler,
         scaler=accelerator.scaler,
@@ -315,14 +322,16 @@ def save_checkpoint(
             "decoder_refinement_initialization": getattr(args, "decoder_refinement_init_record", None),
             "frozen_backbone_fp32": args.frozen_backbone_fp32,
             "global_step_lr_schedule": bool(args.h1_structure_checkpoint or args.global_step_lr_schedule),
-            "event_normalization": "dual_view_clora_plus_nonzero_global_mean_std_v1",
+            "event_normalization": unwrapped.rgb_event_encoder.config.event_normalization if args.refinement_encoder == "idea9" else "dual_view_clora_plus_nonzero_global_mean_std_v1",
             "event_active_bins": {
                 "clora": args.clora_event_active_bins,
                 "rgb_event_encoder": args.rgb_event_active_bins,
                 "total_channels": args.event_bins,
+                **({"refinement_channels": 10} if args.refinement_encoder == "idea9" else {}),
             },
         },
     )
+    os.replace(output_path + ".tmp", output_path)
     logging.info("Saved checkpoint: %s", output_path)
 
 
@@ -390,9 +399,10 @@ def main(args):
     trainable_names = [
         name for name, parameter in model.named_parameters() if parameter.requires_grad
     ]
-    if not trainable_names or not all(
-        "vae.decoder.feature_fusion_blocks." in name for name in trainable_names
-    ):
+    prefixes = ("vae.decoder.feature_fusion_blocks.",)
+    if args.refinement_encoder == "idea9":
+        prefixes += ("rgb_event_encoder.event_encoder.", "rgb_event_encoder.fusion.")
+    if not trainable_names or not all(name.startswith(prefixes) for name in trainable_names):
         raise RuntimeError(f"Invalid Phase 1B trainable whitelist: {trainable_names}")
     trainable_count = sum(parameter.numel() for parameter in trainable_parameters)
     total_count = sum(parameter.numel() for parameter in model.parameters())
@@ -518,7 +528,7 @@ def main(args):
                 # 防止感知损失只进入日志、却因计算图断开而未参与训练。
                 if args.lambda_lpips > 0 and not loss_lpips.requires_grad:
                     raise RuntimeError("LPIPS loss is detached; perceptual supervision cannot backpropagate.")
-                edge_events = batch.get("event_voxel_raw", events_refinement)
+                edge_events = batch["event_voxel_raw"] if args.lambda_edge > 0 else events_refinement
                 loss_edge = event_edge_loss(
                     prediction.float(), target.float(), edge_events.float()
                 )
@@ -529,19 +539,29 @@ def main(args):
                 )
                 accelerator.backward(loss)
                 step_gradient_norm = 0.0
+                grad_groups = {}
                 if accelerator.sync_gradients:
                     clipped_norm = accelerator.clip_grad_norm_(
                         trainable_parameters, args.max_grad_norm
                     )
                     step_gradient_norm = float(clipped_norm.detach())
+                    if (args.refinement_encoder == "idea9" and accelerator.is_main_process
+                            and (global_step == 0 or (global_step + 1) % args.log_steps == 0)):
+                        # 记录裁剪后的梯度范数，确认图像损失确实能到达事件编码器。
+                        current = accelerator.unwrap_model(model)
+                        for label, module in (("event", current.rgb_event_encoder.event_encoder),
+                                              ("fusion", current.rgb_event_encoder.fusion),
+                                              ("decoder", current.vae.decoder.feature_fusion_blocks)):
+                            norms = [p.grad.detach().float().norm() for p in module.parameters() if p.grad is not None]
+                            grad_groups["grad/" + label] = float(torch.stack(norms).norm()) if norms else 0.0
                 optimizer.step()
                 lr_scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
 
-            if accelerator.sync_gradients:
+            if accelerator.sync_gradients and not accelerator.optimizer_step_was_skipped:
                 global_step += 1
                 progress.update(1)
-                if global_step % args.log_steps == 0:
+                if global_step == 1 or global_step % args.log_steps == 0:
                     logs = {
                         "loss/total": float(loss.detach()),
                         "loss/l2": float(loss_l2.detach()),
@@ -549,6 +569,7 @@ def main(args):
                         "loss/edge": float(loss_edge.detach()),
                         "train/lr": lr_scheduler.get_last_lr()[0],
                         "train/gradient_norm": step_gradient_norm,
+                        **grad_groups,
                         "time/elapsed_seconds": time.time() - started_at,
                     }
                     if accelerator.is_main_process:

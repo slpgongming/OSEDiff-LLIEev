@@ -14,7 +14,8 @@ def load_refinement_initialization(model, path, args):
         raise ValueError('Paired initialization seed/Stage3 mismatch.')
     if saved['decoder_refinement_config'] != model.vae.decoder.refinement_config():
         raise ValueError('Paired initialization decoder topology mismatch.')
-    if saved['rgb_event_manifest']['sha256'] != model.rgb_event_encoder.pretrained_manifest['sha256']:
+    # 显式编码器对照只迁移同一 decoder 初值，允许两个编码器的预训练来源不同。
+    if not getattr(args, 'pair_decoder_across_encoders', False) and saved['rgb_event_manifest']['sha256'] != model.rgb_event_encoder.pretrained_manifest['sha256']:
         raise ValueError('Paired initialization HDRev weights mismatch.')
     model.vae.decoder.feature_fusion_blocks.load_state_dict(saved['state_dict'], strict=True)
     # 加载H1与否会消耗不同数量的初始化随机数；恢复到H1融合模块初始化完成后的状态。

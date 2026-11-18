@@ -58,6 +58,16 @@ class StructureEventConfig:
 
 
 def structure_voxel(events, t_ref, geometry, config):
+    counts = _polarity_counts(events, geometry, config, t_ref)
+    return (counts.log1p() / config.count_scale).clamp(0, 1)
+
+
+def refinement_polarity_voxel(events, geometry):
+    """idea9 使用完整分片的时间边界，按 P0…P4、N0…N4 排列，计数只做 log1p。"""
+    return _polarity_counts(events, geometry).log1p()
+
+
+def _polarity_counts(events, geometry, config=None, t_ref=None):
     """输出 [2*bins,H,W]；前 bins 为正、后 bins 为负。
 
     必须提供原始 [t,x,y,p]。绝对时间保持 int64，减去窗口起点后才转换为浮点。
@@ -74,7 +84,8 @@ def structure_voxel(events, t_ref, geometry, config):
             raise ValueError("Float64 timestamps exceed exact integer range; supply int64.")
     if events.shape[0] > 1 and (events[1:, 0] < events[:-1, 0]).any():
         raise ValueError("Raw events must be sorted by timestamp.")
-    if config.mode == "idea4_compatible":
+    bins_count = 5 if config is None else config.bins
+    if config is None or config.mode == "idea4_compatible":
         # 使用原实现的缩放/类型转换顺序，保证整数坐标在缩放后与生成器视图一致。
         scaled = SDEEventFilmDataset._scale_event(None, events, geometry["scale"])
         x, y = scaled[:, 1] - geometry["left"], scaled[:, 2] - geometry["top"]
@@ -86,7 +97,13 @@ def structure_voxel(events, t_ref, geometry, config):
     polarity = events[:, 3]
     if not ((polarity == -1) | (polarity == 0) | (polarity == 1)).all():
         raise ValueError("Raw polarity must be -1/+1 or 0/1.")
-    if config.mode == "idea4_compatible":
+    if config is None:
+        ticks = events[:, 0].long()
+        bins = ticks[valid]
+        if ticks.numel():
+            # 裁剪内像素使用整段事件的时钟，末事件归入最后一箱。
+            bins = ((bins - ticks[0]) * bins_count // (ticks[-1] - ticks[0]).clamp_min(1)).clamp_max(bins_count - 1)
+    elif config.mode == "idea4_compatible":
         cropped_ticks = events[valid, 0].long()
         if cropped_ticks.numel():
             relative = cropped_ticks - cropped_ticks[0]
@@ -101,15 +118,15 @@ def structure_voxel(events, t_ref, geometry, config):
         ticks = events[:, 0].long() - start
         valid &= (ticks >= 0) & (ticks < duration)
         bins = torch.div(ticks[valid] * config.bins, duration, rounding_mode="floor").long()
-    channels = bins + (polarity[valid] <= 0).long() * config.bins
-    voxel = torch.zeros(2 * config.bins, h, w, dtype=torch.float32)
+    channels = bins + (polarity[valid] <= 0).long() * bins_count
+    voxel = torch.zeros(2 * bins_count, h, w, dtype=torch.float32)
     voxel.index_put_((channels.cpu(), y[valid].long().cpu(), x[valid].long().cpu()), torch.ones(int(valid.sum())), accumulate=True)
     if geometry["flip"]:
         voxel = voxel.flip(-1)
     size = geometry["image_size"]
     if (h, w) != (size, size):
         voxel = F.interpolate(voxel[None], (size, size), mode="nearest")[0]
-    return (voxel.log1p() / config.count_scale).clamp(0, 1)
+    return voxel
 
 
 class SDEEventStructureDataset(SDEEventFilmDataset):

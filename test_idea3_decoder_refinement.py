@@ -25,6 +25,8 @@ EXPERIMENTS = {
     "D": {"fusion": True, "events": "shuffled", "fusion_mode": "both"},
     "E": {"fusion": True, "events": "correct", "fusion_mode": "rgb"},
     "F": {"fusion": True, "events": "correct", "fusion_mode": "event"},
+    "G": {"fusion": True, "events": "correct", "refinement_events": "zero", "fusion_mode": "both"},
+    "H": {"fusion": True, "events": "correct", "refinement_events": "shuffled", "fusion_mode": "both"},
 }
 
 
@@ -158,7 +160,10 @@ def main(args):
     resolve_decoder_refinement_args(args, args.event_lora_checkpoint)
     os.makedirs(args.output_dir, exist_ok=True)
 
-    required_event_modes = sorted({EXPERIMENTS[item]["events"] for item in experiments})
+    latent_modes = sorted({EXPERIMENTS[item]["events"] for item in experiments})
+    required_event_modes = sorted(set(latent_modes) | {
+        EXPERIMENTS[item]["refinement_events"] for item in experiments if "refinement_events" in EXPERIMENTS[item]
+    })
     datasets = {}
     for event_mode in required_event_modes:
         dataset_args = argparse.Namespace(**vars(args))
@@ -198,7 +203,7 @@ def main(args):
             fid.add_ground_truth(index, tensor_to_pil(target[0]))
 
         denoised_by_mode = {}
-        for event_mode in required_event_modes:
+        for event_mode in latent_modes:
             sample = samples[event_mode]
             events = sample["events"].unsqueeze(0).to(device, dtype=dtype)
             # 每种事件证据只采样/运行一次 diffusion latent；A/B/E/F 共用 correct z0。
@@ -214,7 +219,7 @@ def main(args):
 
         for experiment in experiments:
             config = EXPERIMENTS[experiment]
-            sample = samples[config["events"]]
+            sample = samples[config.get("refinement_events", config["events"])]
             refinement_events = sample["events_refinement"].unsqueeze(0).to(
                 device, dtype=dtype
             )

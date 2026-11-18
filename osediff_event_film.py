@@ -16,6 +16,7 @@ import json
 from models.event_encoder import EventEncoder
 from models.event_film_lora import EventLoRAConfig, SpatialRGBEventLoRALinear, normalize_event_lora_variant, parse_event_lora_targets
 from models.rgb_event_encoder import RGBEventEncoder
+from models.idea9_rgb_event_encoder import PolarityRGBEventEncoder
 from models.decoder_refinement import (
     normalize_activity_mode,
     normalize_refinement_levels,
@@ -224,14 +225,17 @@ def resolve_decoder_refinement_args(args, checkpoint_path):
     requested = normalize_refinement_variant(
         getattr(args, "decoder_refinement_variant", "legacy_fused"), allow_auto=True
     )
-    if requested != "auto":
-        args.decoder_refinement_variant = requested
-        return args
     try:
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     except TypeError:
         checkpoint = torch.load(checkpoint_path, map_location="cpu")
     config = checkpoint.get("decoder_refinement_config") or {}
+    args.refinement_encoder = (checkpoint.get("rgb_event_encoder_config") or {}).get("variant", "hdrev")
+    if args.refinement_encoder == "idea9":
+        args.rgb_event_active_bins = 5
+    if requested != "auto":
+        args.decoder_refinement_variant = requested
+        return args
     args.decoder_refinement_variant = normalize_refinement_variant(
         config.get("variant", "legacy_fused")
     )
@@ -422,9 +426,12 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
             cgdrs_activity_mode=self.cgdrs_activity_mode,
         )
         if self.rgb_event_encoder is None:
-            self.rgb_event_encoder = RGBEventEncoder(
-                event_channels=getattr(self.args, "event_channels", 5)
-            )
+            if getattr(self.args, "refinement_encoder", "hdrev") == "idea9":
+                if self.decoder_refinement_variant != "legacy_fused":
+                    raise ValueError("idea9 requires the fused pyramid decoder interface.")
+                self.rgb_event_encoder = PolarityRGBEventEncoder()
+            else:
+                self.rgb_event_encoder = RGBEventEncoder(event_channels=getattr(self.args, "event_channels", 5))
         pretrained_root = getattr(self.args, "rgb_event_pretrained_root", None)
         encoder_i_path = getattr(self.args, "rgb_event_encoder_i_path", None)
         encoder_e_path = getattr(self.args, "rgb_event_encoder_e_path", None)
@@ -458,6 +465,13 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
         self.text_encoder.eval()
         self.vae.train()
         trainable = list(self.vae.decoder.feature_fusion_blocks.parameters())
+        if isinstance(self.rgb_event_encoder, PolarityRGBEventEncoder):
+            # 仅事件分支与门控残差更新。RGB 的 InstanceNorm 始终使用冻结统计量。
+            self.rgb_event_encoder.train()
+            self.rgb_event_encoder.rgb_encoder.eval()
+            for module in (self.rgb_event_encoder.event_encoder, self.rgb_event_encoder.fusion):
+                module.requires_grad_(True)
+                trainable.extend(module.parameters())
         trainable_ids = {id(param) for param in trainable}
         stray = [
             name for name, param in self.named_parameters()
@@ -821,16 +835,15 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
                     "Decoder refinement requires the separately normalized "
                     "events_refinement tensor."
                 )
-            with torch.no_grad():
+            train_encoder = isinstance(self.rgb_event_encoder, PolarityRGBEventEncoder) and self.rgb_event_encoder.training
+            with torch.set_grad_enabled(train_encoder and torch.is_grad_enabled()):
                 encoder_output = self.rgb_event_encoder(
                     c_t,
                     events_refinement,
                     fusion_mode=fusion_mode,
                 )
             if self.decoder_refinement_variant == "legacy_fused":
-                fused_features = [
-                    feature.detach() for feature in encoder_output.fused_features
-                ]
+                fused_features = encoder_output.fused_features
             else:
                 rgb_features = [feature.detach() for feature in encoder_output.rgb_features]
                 event_features = [feature.detach() for feature in encoder_output.event_features]
@@ -1023,7 +1036,7 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
                 "state_dict_unet_event_lora": state_unet,
                 "state_dict_existing_event_encoder": self.event_encoder.state_dict(),
             })
-            if bool(getattr(self.args, "bundle_rgb_event_encoder", False)):
+            if isinstance(self.rgb_event_encoder, PolarityRGBEventEncoder) or getattr(self.args, "bundle_rgb_event_encoder", False):
                 sd["state_dict_rgb_event_encoder"] = self.rgb_event_encoder.state_dict()
         torch.save(sd, outf)
 
@@ -1033,6 +1046,13 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
         if not self.decoder_refinement_enabled:
             self.install_decoder_refinement()
         runtime_config = self.vae.decoder.refinement_config()
+        encoder_config = checkpoint.get("rgb_event_encoder_config") or {}
+        if encoder_config.get("variant", "hdrev") != getattr(self.args, "refinement_encoder", "hdrev"):
+            raise ValueError("Stage4 checkpoint and refinement encoder variants differ.")
+        if isinstance(self.rgb_event_encoder, PolarityRGBEventEncoder):
+            if encoder_config != self.rgb_event_encoder.config.to_dict():
+                raise ValueError("idea9 checkpoint preprocessing or encoder architecture mismatch.")
+            self.rgb_event_encoder.load_state_dict(checkpoint["state_dict_rgb_event_encoder"], strict=True)
         checkpoint_config = checkpoint.get("decoder_refinement_config", {})
         checkpoint_variant = normalize_refinement_variant(
             checkpoint_config.get("variant", "legacy_fused")
@@ -1081,7 +1101,7 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
                 f"missing={missing_keys}, skipped={skipped}"
             )
         bundled = checkpoint.get("state_dict_rgb_event_encoder")
-        if bundled is not None:
+        if bundled is not None and not isinstance(self.rgb_event_encoder, PolarityRGBEventEncoder):
             rgb_loaded, rgb_skipped = copy_compatible_state_dict(
                 self.rgb_event_encoder, bundled
             )
@@ -1093,7 +1113,7 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
                 f"[Idea3 Load] bundled_rgb_event_encoder loaded={rgb_loaded}, "
                 f"skipped={rgb_skipped}"
             )
-        elif self.rgb_event_encoder.pretrained_manifest is None:
+        elif bundled is None and self.rgb_event_encoder.pretrained_manifest is None:
             raise RuntimeError(
                 "Checkpoint does not bundle RGBEventEncoder; provide "
                 "--rgb_event_pretrained_root (or three explicit weight paths)."

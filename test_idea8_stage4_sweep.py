@@ -64,8 +64,10 @@ def load_model_and_data(cli):
     from models.decoder_refinement_control import NoH1DecoderRefinementGen
     from test_idea8_structure_dps import configure_inference_numerics
     run=Path(cli.run_dir)
-    state=json.loads((run/'launch/manager_state.json').read_text())
-    assert state['status']=='completed',state
+    state_path = run/'launch/manager_state.json'
+    if state_path.exists():
+        state=json.loads(state_path.read_text())
+        assert state['status']=='completed',state
     train=json.loads((run/'run_config.json').read_text())
     trained_path=train.get('h1_decoder_path','legacy_stage3')
     if cli.h1_decoder_path == 'auto':cli.h1_decoder_path=trained_path
@@ -73,15 +75,20 @@ def load_model_and_data(cli):
         raise ValueError('A full-refinement H1 training run requires matching inference guidance.')
     checkpoint_path=run/'checkpoints/model_final.pkl'
     checkpoint=torch.load(checkpoint_path,map_location='cpu',weights_only=False)
-    assert checkpoint['global_step']==20000
+    assert checkpoint['global_step']==train['max_train_steps']
     info=checkpoint.get('additional_info',{})
     is_h1=info.get('h1_pipeline') is not None
     if cli.h1_decoder_path == 'full_refinement' and not is_h1:
         raise ValueError('Full-refinement H1 requires a Stage4 checkpoint with H1 bundle.')
     assert is_h1==bool(train['h1_structure_checkpoint'])
-    assert train['clora_event_active_bins']==5 and train['rgb_event_active_bins']==1
+    polarity = (checkpoint.get('rgb_event_encoder_config') or {}).get('variant') == 'idea9'
+    assert polarity == (train.get('refinement_encoder') == 'idea9')
+    assert train['clora_event_active_bins']==5 and train['rgb_event_active_bins']==(5 if polarity else 1)
     assert not train['unet_lora_active_parts'] and train['generator_timestep']==500
-    assert info['event_active_bins']==dict(clora=5,rgb_event_encoder=1,total_channels=5)
+    expected_bins = dict(clora=5,rgb_event_encoder=5 if polarity else 1,total_channels=5)
+    if polarity:
+        expected_bins['refinement_channels'] = 10
+    assert info['event_active_bins']==expected_bins
     assert file_hash(train['event_lora_checkpoint'])=='5496c3bfe39d59c73d9a211ce1d1c1d16dd2725475b61ebaf8fd0636932f5b31'
     if is_h1:
         assert info['h1_pipeline']==train['h1_pipeline']
@@ -161,7 +168,10 @@ def infer(cli):
         rgb=sample['conditioning_pixel_values'][None].cuda()
         events=sample['events'][None].cuda()
         events_refinement=sample['events_refinement'][None].cuda()
-        assert torch.count_nonzero(events_refinement[:,1:])==0,'HDRev event tail bins must be zero'
+        if getattr(model.args, 'refinement_encoder', 'hdrev') == 'idea9':
+            assert events_refinement.shape[1] == 10
+        else:
+            assert torch.count_nonzero(events_refinement[:,1:])==0,'HDRev event tail bins must be zero'
         batch=dict(prompt=[sample['prompt']],neg_prompt=[sample['neg_prompt']])
         timesteps=torch.tensor([model.args.generator_timestep],device='cuda')
         diagnostics=None

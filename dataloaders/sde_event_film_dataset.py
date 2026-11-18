@@ -75,6 +75,7 @@ class SDEEventFilmDataset(Dataset):
         self.event_ablation_mode = getattr(args, "event_ablation_mode", "correct")
         self.require_ground_truth = bool(getattr(args, "require_ground_truth", True))
         self.return_geometry = bool(getattr(args, "return_geometry", False))
+        self.polarity_refinement = getattr(args, "refinement_encoder", "hdrev") == "idea9"
         if self.event_ablation_mode not in {"correct", "zero", "shuffled"}:
             raise ValueError(
                 f"Unsupported event_ablation_mode={self.event_ablation_mode}."
@@ -129,7 +130,7 @@ class SDEEventFilmDataset(Dataset):
             raw_or_voxel=raw_or_voxel,
             width=width,
             height=height,
-            return_geometry=self.return_geometry,
+            return_geometry=self.return_geometry or self.polarity_refinement,
         )
         low_t, normal_t, event_t = processed[:3]
 
@@ -148,11 +149,15 @@ class SDEEventFilmDataset(Dataset):
         clora_event_t = self._concentrate_event_voxel(
             event_t, self.clora_event_active_bins
         )
-        refinement_event_t = self._concentrate_event_voxel(
-            event_t, self.rgb_event_active_bins
-        )
         events_clora = self._normalize_event_voxel(clora_event_t)
-        events_refinement = self._normalize_event_voxel_refinement(refinement_event_t)
+        if self.polarity_refinement:
+            from dataloaders.sde_event_structure_dataset import refinement_polarity_voxel
+            events_refinement = refinement_polarity_voxel(raw_or_voxel, processed[3])
+            if self.event_ablation_mode == "zero":
+                events_refinement.zero_()
+        else:
+            refinement_event_t = self._concentrate_event_voxel(event_t, self.rgb_event_active_bins)
+            events_refinement = self._normalize_event_voxel_refinement(refinement_event_t)
 
         output = {
             "conditioning_pixel_values": low_t,
@@ -276,6 +281,8 @@ class SDEEventFilmDataset(Dataset):
         if sample.whole_event_path is not None:
             events = self._read_npz_event(sample.whole_event_path)
             return self._slice_whole_event(events, sample)
+        if self.polarity_refinement:
+            return torch.empty(0, 4, dtype=torch.long)
         # 没有事件文件时返回全零体素，便于调试数据路径，但训练日志会显示 event_activity=0。
         with Image.open(sample.low_path) as img:
             w, h = img.size
