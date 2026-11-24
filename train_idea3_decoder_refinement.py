@@ -76,7 +76,7 @@ def parse_args(argv=None):
     parser.add_argument("--event_lora_checkpoint", required=True)
     parser.add_argument("--event_lora_targets", type=lambda value: parse_event_lora_targets(value, allow_auto=True), default="auto")
     parser.add_argument("--unet_lora_active_parts", type=parse_unet_lora_parts,
-                        default=("down", "mid", "up"))
+                        default=("up_blocks.3", "conv_out"))
     parser.add_argument("--unet_lora_trainable_parts", type=parse_unet_lora_parts, default=None,
                         help="Stage4 freezes UNet; only none is accepted.")
     parser.add_argument("--output_dir", required=True)

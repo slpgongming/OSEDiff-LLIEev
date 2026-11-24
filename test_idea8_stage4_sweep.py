@@ -84,7 +84,8 @@ def load_model_and_data(cli):
     polarity = (checkpoint.get('rgb_event_encoder_config') or {}).get('variant') == 'idea9'
     assert polarity == (train.get('refinement_encoder') == 'idea9')
     assert train['clora_event_active_bins']==5 and train['rgb_event_active_bins']==(5 if polarity else 1)
-    assert not train['unet_lora_active_parts'] and train['generator_timestep']==500
+    # 继承训练时的普通 LoRA 选择，支持 LightContributor 及旧版 none。
+    assert train['generator_timestep']==500
     expected_bins = dict(clora=5,rgb_event_encoder=5 if polarity else 1,total_channels=5)
     if polarity:
         expected_bins['refinement_channels'] = 10

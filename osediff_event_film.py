@@ -42,7 +42,21 @@ _UNET_LORA_ADAPTERS = {
     "down": "default_encoder",  # down_blocks and conv_in
     "mid": "default_others",   # mid_block and remaining non-down/up modules
     "up": "default_decoder",   # up_blocks and conv_out
+    "up_blocks.3": "default_decoder",
+    "conv_out": "default_decoder",
 }
+
+
+LIGHT_CONTRIBUTOR_PARTS = ("up_blocks.3", "conv_out")
+
+
+def _ordinary_lora_selected(name, adapter, parts):
+    """按模块路径精确选择普通 LoRA；不操作 Event-LoRA 或主干权重。"""
+    return any(
+        _UNET_LORA_ADAPTERS[part] == adapter
+        and (part in UNET_LORA_PARTS or name == part or name.startswith(part + "."))
+        for part in parts
+    )
 
 
 def parse_unet_lora_parts(value):
@@ -55,19 +69,21 @@ def parse_unet_lora_parts(value):
     else:
         parts = list(value)
     parts = [part.strip().lower() for part in parts]
-    invalid = set(parts) - set(UNET_LORA_PARTS)
+    parts = [p for part in parts for p in (LIGHT_CONTRIBUTOR_PARTS if part in {"lightcontributor", "light_contributor"} else (part,))]
+    allowed = UNET_LORA_PARTS + LIGHT_CONTRIBUTOR_PARTS
+    invalid = set(parts) - set(allowed)
     if invalid or len(parts) != len(set(parts)):
         raise ValueError(
             f"Invalid UNet LoRA parts {value!r}; use none or a comma-separated "
-            "selection of down,mid,up without duplicates."
+            "selection of down,mid,up,up_blocks.3,conv_out (or LightContributor) without duplicates."
         )
-    return tuple(part for part in UNET_LORA_PARTS if part in parts)
+    return tuple(part for part in allowed if part in parts)
 
 
 def validate_unet_lora_training_parts(active, trainable):
     active = parse_unet_lora_parts(active)
     trainable = parse_unet_lora_parts(trainable)
-    if not set(trainable).issubset(active):
+    if not all(part in active or (part in LIGHT_CONTRIBUTOR_PARTS and "up" in active) for part in trainable):
         raise ValueError(
             "Trainable ordinary UNet LoRA parts must also be active; "
             f"active={active}, trainable={trainable}."
@@ -481,14 +497,25 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
             raise RuntimeError(f"Unexpected trainable parameters: {stray}")
         return trainable
 
-    def activate_lora_adapters(self, parts=UNET_LORA_PARTS):
+    def activate_lora_adapters(self, parts=LIGHT_CONTRIBUTOR_PARTS):
         """选择普通 UNet LoRA；自定义 Event-LoRA 不受 PEFT 开关影响。"""
         parts = parse_unet_lora_parts(parts)
         if parts:
-            self.unet.set_adapter([_UNET_LORA_ADAPTERS[part] for part in parts])
+            self.unet.set_adapter(list(dict.fromkeys(_UNET_LORA_ADAPTERS[part] for part in parts)))
             self.unet.enable_adapters()
         else:
             self.unet.disable_adapters()
+        # 同一 decoder adapter 横跨多个 up block，必须在模块级门控残差。
+        # 保存初始 scaling，确保反复切换 none/LightContributor/up 能恢复原幅度。
+        for name, module in self.unet.named_modules():
+            if not hasattr(module, "lora_A") or not hasattr(module, "scaling"):
+                continue
+            if getattr(module, "merged", False):
+                raise RuntimeError("Unmerge ordinary LoRA before changing active parts.")
+            if not hasattr(module, "_light_contributor_scaling"):
+                module._light_contributor_scaling = dict(module.scaling)
+            for adapter, scale in module._light_contributor_scaling.items():
+                module.scaling[adapter] = scale if _ordinary_lora_selected(name, adapter, parts) else 0.0
         self.vae.set_adapter(["default_encoder"])
         self.active_unet_lora_parts = parts
         print(f"[UNet ordinary LoRA] active={','.join(parts) or 'none'}")
@@ -531,7 +558,7 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
             if "lora_A." in name or "lora_B." in name:
                 marker = "lora_A." if "lora_A." in name else "lora_B."
                 adapter = name.split(marker, 1)[1].split(".", 1)[0]
-                parameter.requires_grad_(adapter in selected_adapters)
+                parameter.requires_grad_(_ordinary_lora_selected(name.split(marker, 1)[0].rstrip("."), adapter, trainable_parts))
         set_event_lora_trainable(
             self.unet,
             train_lora=True,
@@ -652,7 +679,7 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
     def set_train_stage(self, stage):
         if stage in {2, 3, "2", "3"}:
             active_parts, trainable_parts = validate_unet_lora_training_parts(
-                getattr(self.args, "unet_lora_active_parts", ()),
+                getattr(self.args, "unet_lora_active_parts", LIGHT_CONTRIBUTOR_PARTS),
                 getattr(self.args, "unet_lora_trainable_parts", ()),
             )
             self.activate_lora_adapters(active_parts)
@@ -673,7 +700,7 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
                 if "lora_A." in name or "lora_B." in name:
                     marker = "lora_A." if "lora_A." in name else "lora_B."
                     adapter = name.split(marker, 1)[1].split(".", 1)[0]
-                    param.requires_grad_(adapter in selected_adapters)
+                    param.requires_grad_(_ordinary_lora_selected(name.split(marker, 1)[0].rstrip("."), adapter, self.trainable_unet_lora_parts))
                     matched_adapters.add(adapter)
             if selected_adapters - matched_adapters:
                 raise RuntimeError(
@@ -1551,7 +1578,7 @@ class OSEDiffEventFiLMTest(torch.nn.Module):
         # Stage2/3 测试入口显式提供默认空选择；其他使用此 wrapper 的
         # Stage4/5 入口继续沿用完整普通 LoRA adapter 组合。
         self.gen.activate_lora_adapters(
-            getattr(args, "unet_lora_parts", UNET_LORA_PARTS)
+            getattr(args, "unet_lora_parts", LIGHT_CONTRIBUTOR_PARTS)
         )
         self.gen.eval()
         self.weight_dtype = torch.float16 if getattr(args, "mixed_precision", "fp16") == "fp16" else torch.float32

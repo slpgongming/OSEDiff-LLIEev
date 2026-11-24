@@ -336,8 +336,8 @@ def parse_args():
     parser.add_argument("--stage", type=int, choices=[2, 3], default=2,
         help="Stage label for logging/output semantics; checkpoint content is selected by --osediff_path.")
     parser.add_argument(
-        "--unet_lora_parts", type=parse_unet_lora_parts, default=(),
-        help="推理时激活的普通 UNet LoRA 分组：none 或 down,mid,up 的逗号分隔子集；默认 none。Event-LoRA 始终启用。",
+        "--unet_lora_parts", type=parse_unet_lora_parts, default=("up_blocks.3", "conv_out"),
+        help="推理时激活的普通 UNet LoRA 分组：none、LightContributor 或 down,mid,up,up_blocks.3,conv_out 的子集；默认 LightContributor（up_blocks.3+conv_out）。Event-LoRA 始终启用。",
     )
     parser.add_argument("--input_image", "-i", type=str, required=True,
         help="SDE test root with scene/low and scene/normal folders.")

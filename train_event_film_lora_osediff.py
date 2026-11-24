@@ -159,8 +159,8 @@ def parse_args():
     parser.add_argument("--event_lora_targets", type=lambda value: parse_event_lora_targets(value, allow_auto=True), default="auto",
                         help="self-attention Event-LoRA projections: auto, none, all, or q,k,v,out subset; auto inherits Event checkpoint or uses v.")
     parser.add_argument(
-        "--unet_lora_active_parts", type=parse_unet_lora_parts, default=(),
-        help="训练前向中激活的普通 UNet LoRA 分组：none 或 down,mid,up 的逗号分隔子集；默认 none。",
+        "--unet_lora_active_parts", type=parse_unet_lora_parts, default=("up_blocks.3", "conv_out"),
+        help="训练前向中激活的普通 UNet LoRA 分组：none、LightContributor 或 down,mid,up,up_blocks.3,conv_out 的子集；默认 LightContributor（up_blocks.3+conv_out）。",
     )
     parser.add_argument(
         "--unet_lora_trainable_parts", type=parse_unet_lora_parts, default=(),

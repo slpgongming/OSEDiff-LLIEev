@@ -1,0 +1,12 @@
+LightContributor 普通 UNet LoRA 选择
+
+LightContributor = up_blocks.3 + conv_out，仅控制原有普通 LoRA 残差，不修改主干或 Event-LoRA。
+Stage2/3：--unet_lora_active_parts LightContributor（默认）。关闭：none。
+分别选择：up_blocks.3 或 conv_out。原有 down,mid,up 仍可使用；up 表示全部 up blocks 和 conv_out。
+解冻仍独立：--unet_lora_trainable_parts 默认 none；需要训练提亮层时显式设为 LightContributor。
+推理：--unet_lora_parts LightContributor（默认）；复现旧的无普通 LoRA 推理请显式传 none。
+Stage4/idea9：默认激活两部分，但 UNet 仍冻结。train_idea9_stage4_cjl.sh 支持 UNET_LORA_ACTIVE_PARTS=none 关闭。
+Stage4 sweep 从 run_config 继承选择，旧训练配置的 none 保持不变。
+Stage5 原有全部 LoRA 默认解冻策略保持不变，也可显式选择新分组。
+checkpoint 沿用已有 active/trainable parts 元数据，不增加权重键。Stage2/3 恢复会检查设置一致性。
+不要将新默认应用到旧实验并声称完全复现；旧实验必须传入其原始激活配置。
