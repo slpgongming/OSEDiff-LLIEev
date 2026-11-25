@@ -236,6 +236,8 @@ Event-LoRA target selection and checkpoint rules:
 - V-only checkpoints without target metadata are interpreted as legacy `v`. Key evidence must agree with the declared target set. The historical V shared-head state keys remain unchanged.
 - After building Stage 2, run a zero-init consistency check: Stage 1 output and untrained Stage 2 output should be nearly identical.
 
+- The finetuned regularizer has one fixed policy: inherit the generator's Event-LoRA configuration with independent A/B and event heads; activate/train every ordinary UNet adapter and every Event-LoRA A/B/head while freezing the backbone. Generator stage and ordinary-LoRA masks do not restrict it. Share only detached EventEncoder features; diffusion loss must not update the generator or shared encoder. The regularizer mode CLI/environment switch has been removed. Preserve weights-only legacy initialization, and resume optimizers only when recorded activation/training policy agrees.
+
 ### Stage 2/3 training stability and resume
 
 - Keep the modulation delta and its spatial TV connected to the event head. If either `--lambda_mod` or `--lambda_smooth` is nonzero, the trainer rejects `--gradient_checkpointing`. The attention score, softmax and weighted-value operations in the event residual attention path use FP32.

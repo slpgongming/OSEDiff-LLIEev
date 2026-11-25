@@ -236,6 +236,8 @@ Event-LoRA 目标选择与 checkpoint 规则：
 - 缺少 targets 元信息的旧 checkpoint 按 V-only 解释，并核对实际权重键；旧 V 共享头键名保持不变。
 - Stage 2 刚构建完成后应做 zero-init consistency check：Stage 1 输出与 Stage 2 未训练输出应几乎一致。
 
+- Finetuned regularizer 固定沿用生成器的 Event-LoRA 配置，A/B 与事件头权重独立；激活并训练全部普通 UNet adapter 和全部 Event-LoRA A/B、事件头，冻结 backbone。生成器阶段和普通 LoRA 掩码不限制 regularizer。仅共享 detached 的 EventEncoder 特征，diffusion loss 不更新生成器或共享编码器。移除 regularizer mode 的命令行与环境变量开关。保留旧权重初始化能力，仅在记录的激活与训练策略一致时恢复优化器。
+
 ### Stage 2/3 训练稳定性与续训
 
 - 调制增量及其空间 TV 必须保留到事件头的梯度。只要 `--lambda_mod` 或 `--lambda_smooth` 非零，训练入口就拒绝 `--gradient_checkpointing`。事件残差注意力中的注意力打分、softmax 和对 V 的加权运算使用 FP32。

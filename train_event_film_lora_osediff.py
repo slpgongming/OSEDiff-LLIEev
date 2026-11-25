@@ -231,13 +231,6 @@ def parse_args():
     )
     parser.add_argument("--mod_num_heads", type=int, default=4)
     parser.add_argument("--mod_window_size", type=int, default=8)
-    parser.add_argument(
-        "--regularizer_lora_mode",
-        type=str,
-        default="same_as_generator",
-        choices=["original", "same_as_generator", "event_lora", "event_film"],
-        help="unet_update 使用普通 PEFT LoRA，或使用与 Generator 同结构但权重独立的 Event-LoRA。",
-    )
 
     parser.add_argument("--train_batch_size", type=int, default=4)
     parser.add_argument("--num_training_epochs", type=int, default=10000)

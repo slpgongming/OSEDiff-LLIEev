@@ -24,8 +24,20 @@ Stage 3 解冻选中目标的 Event-LoRA A/B。推理仍使用 --unet_lora_parts
 控制普通 LoRA，Stage 2/3 测试入口默认 none。
 
 none 不安装 Event-LoRA，保留普通 PEFT 结构。若同时没有任何可训练的普通
-LoRA，Stage 2/3 会在启动阶段报错。same_as_generator regularizer 沿用
-生成器目标集；original regularizer 继续使用普通 PEFT LoRA。
+LoRA，Stage 2/3 会在启动阶段报错。
+
+Finetuned regularizer 固定沿用生成器的 Event-LoRA 配置，权重独立；
+不再接受 --regularizer_lora_mode 或 REGULARIZER_LORA_MODE。
+其普通 LoRA default_encoder/default_decoder/default_others 全部激活并训练，
+Event-LoRA A/B 与事件头也全部训练，backbone 冻结。此策略不受生成器
+--unet_lora_active_parts、--unet_lora_trainable_parts 或 Stage 2/3 冻结策略限制。
+共享 EventEncoder 的输出通过 no_grad/detach 使用，diff loss 只更新
+regularizer 自身适配参数；lambda_vsd_lora=0 时不会更新 regularizer。
+
+Checkpoint 记录 regularizer_training_policy 和普通 LoRA 激活/训练组。
+旧普通 LoRA、旧 Event-LoRA 均可用于 weights-only 初始化；仅在记录的
+训练策略一致时允许 optimizer resume。策略不同或缺少记录时，使用
+--init_from_event_checkpoint 和新的输出目录。
 
 当前目标集迁移的输出未必与旧模型完全相同：原先关闭的普通 LoRA 投影
 改成 Event-LoRA 后，其 A/B 会参与前向，即使新增事件头为零。

@@ -1222,12 +1222,15 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
 
 class OSEDiffEventFiLMReg(torch.nn.Module):
     """
-    fine-tuned regularizer。
+    fine-tuned regularizer：冻结 backbone，独立训练全部普通及 Event-LoRA。
 
     作用：
     沿用 OSEDiff 的 VSD/diff loss 路径，但 timestep 由训练 loop 传入，
     保证每个 step 中 Generator 和 regularizer 使用同一个 timestep 值。
     """
+
+    ORDINARY_LORA_ADAPTERS = ("default_encoder", "default_decoder", "default_others")
+    TRAINING_POLICY = "all_ordinary_and_event_lora_v1"
 
     def __init__(self, args, accelerator):
         super().__init__()
@@ -1277,15 +1280,6 @@ class OSEDiffEventFiLMReg(torch.nn.Module):
         )
         self.unet_fix.load_state_dict(load_file(os.path.join(unet_dir, "diffusion_pytorch_model.safetensors")))
         self.unet_update, self.lora_unet_modules_encoder, self.lora_unet_modules_decoder, self.lora_unet_others = initialize_unet(args)
-        self.regularizer_lora_mode = getattr(
-            args, "regularizer_lora_mode", "same_as_generator"
-        )
-        if self.regularizer_lora_mode in {"event_lora", "event_film"}:
-            print(
-                f"[DEPRECATED] regularizer_lora_mode={self.regularizer_lora_mode} "
-                "is mapped to same_as_generator."
-            )
-            self.regularizer_lora_mode = "same_as_generator"
         self._shared_event_encoder_ref = [None]
         self.event_lora_config = None
         self.event_film_installed = False
@@ -1309,14 +1303,12 @@ class OSEDiffEventFiLMReg(torch.nn.Module):
         event_encoder = self._shared_event_encoder_ref[0]
         if event_encoder is None:
             raise RuntimeError(
-                "regularizer_lora_mode=same_as_generator requires "
+                "The finetuned regularizer requires "
                 "sharing Generator.event_encoder."
             )
         return event_encoder
 
     def install_event_lora(self):
-        if self.regularizer_lora_mode != "same_as_generator":
-            return 0, self.event_film_replaced_names
         if self.event_film_installed:
             return 0, self.event_film_replaced_names
         if self.event_lora_config is None:
@@ -1340,40 +1332,43 @@ class OSEDiffEventFiLMReg(torch.nn.Module):
     install_event_film_lora = install_event_lora
 
     def set_train(self):
+        # Generator 的激活范围和 Stage 2/3 冻结策略不限制 regularizer。
+        self.install_event_lora()
+        self.unet_update.set_adapter(list(self.ORDINARY_LORA_ADAPTERS))
+        self.unet_update.enable_adapters()
         self.unet_update.train()
         self.unet_update.requires_grad_(False)
         for name, param in self.unet_update.named_parameters():
-            param.requires_grad = "lora" in name
-        if self.regularizer_lora_mode == "same_as_generator":
-            self.install_event_lora()
-            # 只共享 EventEncoder；regularizer 的 LoRA A/B 与 CBAM/FiLM head 均独立训练。
-            set_event_lora_trainable(self.unet_update, train_lora=True, train_modulation=True)
-            set_modulation_enabled_for_all_event_lora(self.unet_update, True)
+            if "lora_A." in name or "lora_B." in name:
+                param.requires_grad_(True)
+        # 只共享 detached 事件特征；A/B 和事件头属于 regularizer 自己。
+        set_event_lora_trainable(self.unet_update, train_lora=True, train_modulation=True)
+        set_modulation_enabled_for_all_event_lora(self.unet_update, True)
+
+    def _validate_resume_policy(self, checkpoint):
+        # 旧 mode 仅用于读取历史 checkpoint，不再是可配置的运行参数。
+        legacy_mode = checkpoint.get("regularizer_lora_mode", "same_as_generator")
+        policy = checkpoint.get("regularizer_training_policy")
+        expected = set(self.ORDINARY_LORA_ADAPTERS)
+        compatible = (
+            legacy_mode in {"same_as_generator", "event_lora", "event_film"}
+            and policy in {None, self.TRAINING_POLICY}
+            and all(set(checkpoint.get(key, ())) == expected for key in (
+                "regularizer_ordinary_lora_active_adapters",
+                "regularizer_ordinary_lora_trainable_adapters",
+            ))
+        )
+        if not compatible:
+            raise ValueError(
+                "Regularizer training policy changed or is unrecorded. "
+                "Use --init_from_event_checkpoint with a new output directory "
+                "for weights-only initialization instead of optimizer resume."
+            )
 
     def load_ckpt(self, checkpoint, strict_config=True, migrate_targets=False):
         state = checkpoint.get("state_dict_reg", checkpoint.get("state_dict_unet", {}))
-        checkpoint_mode = checkpoint.get("regularizer_lora_mode")
-        if checkpoint_mode in {"event_lora", "event_film"}:
-            checkpoint_mode = "same_as_generator"
-        if (
-            strict_config
-            and checkpoint_mode is not None
-            and checkpoint_mode != self.regularizer_lora_mode
-        ):
-            raise ValueError(
-                "regularizer_lora_mode mismatch: "
-                f"runtime={self.regularizer_lora_mode}, checkpoint={checkpoint_mode}"
-            )
-        if (
-            not strict_config
-            and checkpoint_mode is not None
-            and checkpoint_mode != self.regularizer_lora_mode
-        ):
-            print(
-                "[Reg Init] mode changed across stages: "
-                f"{checkpoint_mode} -> {self.regularizer_lora_mode}; "
-                "only compatible LoRA weights will be initialized."
-            )
+        if strict_config:
+            self._validate_resume_policy(checkpoint)
         checkpoint_config_dict = checkpoint.get("regularizer_event_lora_config")
         if (migrate_targets and checkpoint_config_dict and self.event_lora_config is not None
                 and EventLoRAConfig(**checkpoint_config_dict).variant != self.event_lora_config.variant):
@@ -1388,7 +1383,7 @@ class OSEDiffEventFiLMReg(torch.nn.Module):
             } else "per_module")
             if regularizer_metadata.get("shared_heads") != layout:
                 raise ValueError("Regularizer Event-LoRA shared-head layout mismatch.")
-        if (strict_config or not migrate_targets) and self.regularizer_lora_mode == "same_as_generator" and self.event_lora_config is not None and any(".lora_down." in key for key in state) and source_targets != self.event_lora_config.targets:
+        if (strict_config or not migrate_targets) and self.event_lora_config is not None and any(".lora_down." in key for key in state) and source_targets != self.event_lora_config.targets:
             raise ValueError(f"Regularizer Event-LoRA targets mismatch: {source_targets} -> {self.event_lora_config.targets}")
         if (
             strict_config
@@ -1405,7 +1400,7 @@ class OSEDiffEventFiLMReg(torch.nn.Module):
             any(marker in key for marker in event_lora_state_keys())
             for key in state
         )
-        if self.regularizer_lora_mode == "same_as_generator" and has_event_film_state:
+        if has_event_film_state:
             self.install_event_lora()
             if migrate_targets and source_targets != self.event_lora_config.targets:
                 state, report = migrate_event_lora_state(
@@ -1420,18 +1415,15 @@ class OSEDiffEventFiLMReg(torch.nn.Module):
             else:
                 _assert_event_checkpoint_keys(self.unet_update, state, self.event_film_replaced_names)
             loaded, skipped = copy_compatible_state_dict(self.unet_update, state)
-        elif self.regularizer_lora_mode == "same_as_generator":
+        else:
             # 普通 LoRA checkpoint：先加载 unet_update，再按 Generator variant 替换。
             loaded, skipped = _load_compatible_named_parameters(self.unet_update, state)
             self.install_event_lora()
-        else:
-            loaded, skipped = _load_compatible_named_parameters(self.unet_update, state)
 
         print(
             "[Reg Load] "
-            f"mode={self.regularizer_lora_mode}, "
             f"unet_loaded={loaded}, unet_skipped={skipped}, "
-            f"shared_event_encoder={self.regularizer_lora_mode == 'same_as_generator'}"
+            "shared_event_encoder=True"
         )
 
     def state_dict_reg(self):
@@ -1456,12 +1448,8 @@ class OSEDiffEventFiLMReg(torch.nn.Module):
         })
         state = {
             "state_dict_reg": self.state_dict_reg(),
-            "regularizer_lora_mode": self.regularizer_lora_mode,
-            "regularizer_event_lora_config": (
-                self.event_lora_config.to_dict()
-                if self.regularizer_lora_mode == "same_as_generator"
-                else None
-            ),
+            "regularizer_training_policy": self.TRAINING_POLICY,
+            "regularizer_event_lora_config": self.event_lora_config.to_dict(),
             "regularizer_event_lora_metadata": (
                 {
                     "version": 2,
@@ -1475,7 +1463,6 @@ class OSEDiffEventFiLMReg(torch.nn.Module):
                         for name, module in iter_event_lora_modules(self.unet_update)
                     },
                 }
-                if self.regularizer_lora_mode == "same_as_generator" else None
             ),
             "reg_event_film_replaced_names": self.event_film_replaced_names,
             "regularizer_ordinary_lora_active_adapters": tuple(active),
@@ -1484,7 +1471,7 @@ class OSEDiffEventFiLMReg(torch.nn.Module):
         return state
 
     def _predict_with_update_unet(self, noisy_latents, timesteps, prompt_embeds, events):
-        if self.regularizer_lora_mode != "same_as_generator" or not self.event_lora_config.targets:
+        if not self.event_lora_config.targets:
             return self.unet_update(
                 noisy_latents,
                 timestep=timesteps,
