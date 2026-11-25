@@ -38,6 +38,8 @@ def file_hash(path):
 
 def parse_args(argv=None):
     p=argparse.ArgumentParser()
+    from dataloaders.event_denoising import add_event_denoising_arguments
+    add_event_denoising_arguments(p)
     p.add_argument('--run_dir',required=True)
     p.add_argument('--output_dir',required=True)
     p.add_argument('--test_root',default='/home/data/Chen_data/SDE_dataset/sde_in_release/test')
@@ -95,6 +97,9 @@ def load_model_and_data(cli):
         assert info['h1_pipeline']==train['h1_pipeline']
         assert file_hash(train['h1_structure_checkpoint'])==info['h1_pipeline']['h1_sha256']
     args=argparse.Namespace(**train)
+    # 推理开关只由本次 CLI 决定，不继承训练目录中的同名参数。
+    args.event_denoise_ms = cli.event_denoise_ms
+    args.event_denoise_time_unit = cli.event_denoise_time_unit
     args.decoder_refinement_enabled=False
     set_seed(cli.seed)
     numerics=configure_inference_numerics(True)
@@ -122,6 +127,9 @@ def load_model_and_data(cli):
                   h1_decoder_path=cli.h1_decoder_path, decoder_level_order='up_blocks execution, deepest to shallowest',
                   backbone_dtype='float32',refinement_autocast='float16',uses_gt_for_guidance=False,
                   metric_protocol='PSNR(Y)/SSIM(Y) ycbcr; LPIPS float RGB; whole-set FID from PNG')
+    if cli.event_denoise_ms:
+        metadata.update(event_denoise_ms=cli.event_denoise_ms,
+                        event_denoise_time_unit=cli.event_denoise_time_unit)
     del checkpoint
     return model,dataset,metadata
 

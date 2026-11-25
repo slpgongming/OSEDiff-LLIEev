@@ -26,6 +26,8 @@ def parse_args():
     p.add_argument('--seed',type=int,default=42)
     p.add_argument('--aggregate',action='store_true')
     p.add_argument('--audit',action='store_true')
+    from dataloaders.event_denoising import add_event_denoising_arguments
+    add_event_denoising_arguments(p)
     a=p.parse_args()
     if a.shards<1 or not 0<=a.shard<a.shards or a.limit<0:p.error('Invalid shard/limit')
     return a
@@ -50,7 +52,10 @@ def infer(a):
         assert all(torch.equal(v.cpu(),bundle[name][k]) for k,v in module.state_dict().items())
     for m in [gen,head,teacher]:m.eval().requires_grad_(False)
     guidance=GuidanceConfig(**bundle['signature']['guidance'])
-    dataset=SDEEventStructureDataset('test',gen.args,StructureEventConfig.from_dict(meta['event_config']),a.test_root)
+    dataset_args=argparse.Namespace(**vars(gen.args))
+    dataset_args.event_denoise_ms=a.event_denoise_ms
+    dataset_args.event_denoise_time_unit=a.event_denoise_time_unit
+    dataset=SDEEventStructureDataset('test',dataset_args,StructureEventConfig.from_dict(meta['event_config']),a.test_root)
     assert len(dataset)==2741 and a.limit<=len(dataset)
     out=Path(a.output_dir);out.mkdir(parents=True,exist_ok=True)
     settings={name:dict(levels=[1,2,3],weight=1.,guidance_enabled=enabled) for name,enabled in [('H1_off',False),('H1_on',True)]}
@@ -59,6 +64,9 @@ def infer(a):
         dataset_count=len(dataset),limit=a.limit,shards=a.shards,settings=settings,teacher='frozen_initial_full_head',
         backbone_dtype='float32',refinement_autocast='float16',uses_gt_for_guidance=False,
         metric_protocol='PSNR(Y)/SSIM(Y) ycbcr; LPIPS float RGB; whole-set FID from PNG')
+    if a.event_denoise_ms:
+        manifest.update(event_denoise_ms=a.event_denoise_ms,
+                        event_denoise_time_unit=a.event_denoise_time_unit)
     # JSON规范化tuple/list，避免恢复时只因序列类型不同拒绝同一配置。
     manifest=json.loads(json.dumps(manifest))
     mp=out/f'manifest_shard{a.shard}.json'

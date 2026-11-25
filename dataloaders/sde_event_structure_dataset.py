@@ -1,4 +1,4 @@
-"""原事件输入保持不变，新增 idea4 兼容/固定窗口两种正负分离结构视图。"""
+"""默认保留原事件输入；结构视图支持 idea4 兼容/固定窗口及可选推理去噪。"""
 
 import argparse
 import csv
@@ -118,6 +118,18 @@ def _polarity_counts(events, geometry, config=None, t_ref=None):
         ticks = events[:, 0].long() - start
         valid &= (ticks >= 0) & (ticks < duration)
         bins = torch.div(ticks[valid] * config.bins, duration, rounding_mode="floor").long()
+    if geometry.get("event_denoise_ms", 0):
+        from dataloaders.event_denoising import spatiotemporal_support_mask
+        # 所有事件视图共用同一裁区和过滤规则；bins 已在过滤前计算，保留各视图原时钟。
+        cropped = events[valid].clone()
+        cropped[:, 1], cropped[:, 2] = x[valid], y[valid]
+        keep = torch.from_numpy(spatiotemporal_support_mask(
+            cropped.cpu().numpy(), h, w, geometry["event_denoise_ms"],
+            geometry["event_denoise_time_unit"],
+        )).to(events.device)
+        selected = valid.nonzero(as_tuple=True)[0]
+        valid[selected[~keep]] = False
+        bins = bins[keep]
     channels = bins + (polarity[valid] <= 0).long() * bins_count
     voxel = torch.zeros(2 * bins_count, h, w, dtype=torch.float32)
     voxel.index_put_((channels.cpu(), y[valid].long().cpu(), x[valid].long().cpu()), torch.ones(int(valid.sum())), accumulate=True)

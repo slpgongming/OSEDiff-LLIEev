@@ -1,0 +1,32 @@
+推理时空一致性去噪（idea9）
+
+在现有推理命令后追加 --event_denoise_ms 2，即启用前后 ±2ms 支持过滤。
+默认不启用；显式 --event_denoise_ms 0 也完全旁路，沿用原有体素及归一化路径。
+支持非负有限小数，例如 0.5、1、2、5；负值、NaN、Inf 会报错。
+
+原始时间戳默认按微秒(us)解释，对应本项目 SDE 数据。其他数据应按真实单位设置：
+--event_denoise_ms 2 --event_denoise_time_unit ns
+可选 us、ns、ms；这个单位指原始事件文件的时间戳，不是图像文件名或帧编号。
+
+入口：
+test_event_film_lora_osediff.py
+test_event_film_lora_metrics.py（继承同一 parser）
+test_event_film_lora_checkpoint_range.py（透传参数）
+test_idea3_decoder_refinement.py
+test_idea8_structure_dps.py / test_idea8_h1_toggle.py（继承同一 parser）
+test_idea8_stage4_sweep.py
+test_joint_h1_refinement.py
+
+实现：每个原始事件在 3×3 邻域的其他8个像素中，只要存在同极性、时间差不超过
+阈值的事件就保留；查找包括过去与未来，是离线双向过滤。同像素反复触发不提供支持。
+所有原始事件均可成为邻居，不要求邻居本身也通过过滤。规则与先前1/2/5ms实验一致。
+实现仅使用 NumPy，无需安装 numba。
+
+时空裁剪后、体素化及缩放前执行。生成器5通道保留过滤前裁区首末时间；idea9的10通道
+正负分离视图继续使用过滤前完整分片的时间边界。两种视图共享裁区内的过滤集合，但
+保持各自原有分箱语义。H1结构视图也读取同一推理开关，并保留原有窗口及时间边界。
+事件全被过滤时返回零体素。zero/shuffled消融按原先顺序与过滤组合，GT不参与过滤。
+
+仅支持 split=test 的原始 int64 [t,x,y,p] 事件，极性0/1或-1/+1；预计算体素不能恢复
+事件时序，启用时明确报错。训练默认完全不变，也不允许把正阈值用于训练数据集。
+未指定参数时不增加输出字段。过滤开关不改变现有保存图片/计算指标的选项。

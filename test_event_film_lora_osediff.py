@@ -329,6 +329,8 @@ def build_summary_rows(stats_by_mode, modes, include_scene):
 
 def parse_args():
     parser = argparse.ArgumentParser()
+    from dataloaders.event_denoising import add_event_denoising_arguments
+    add_event_denoising_arguments(parser)
     from dataloaders.sdsd_preprocessing import add_sdsd_arguments
     add_sdsd_arguments(parser)
     parser.add_argument("--event_lora_targets", type=lambda value: parse_event_lora_targets(value, allow_auto=True), default="auto",

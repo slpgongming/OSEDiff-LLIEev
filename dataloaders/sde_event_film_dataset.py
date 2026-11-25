@@ -51,6 +51,11 @@ class SDEEventFilmDataset(Dataset):
         super().__init__()
         self.args = args
         self.split = split
+        from dataloaders.event_denoising import nonnegative_milliseconds
+        self.event_denoise_ms = nonnegative_milliseconds(getattr(args, "event_denoise_ms", 0))
+        self.event_denoise_time_unit = getattr(args, "event_denoise_time_unit", "us")
+        if self.event_denoise_ms and split != "test":
+            raise ValueError("event_denoise_ms is inference-only (split=test).")
         self.root_dir = root_dir or getattr(args, "train_data_root")
         self.image_size = int(getattr(args, "image_size", 256))
         self.event_bins = int(getattr(args, "event_bins", 5))
@@ -120,6 +125,8 @@ class SDEEventFilmDataset(Dataset):
                 target_width=width,
                 target_height=height,
             )
+        if self.event_denoise_ms and raw_or_voxel.ndim != 2:
+            raise ValueError("Event denoising requires raw [t,x,y,p], not precomputed voxels.")
         low_t = transforms.ToTensor()(low_img)
         normal_t = transforms.ToTensor()(normal_img)
 
@@ -380,6 +387,9 @@ class SDEEventFilmDataset(Dataset):
             # 仅描述已经抽取的几何操作；新增视图不再抽取随机 crop/flip。
             result += (dict(scale=scale, top=top, left=left, crop_h=crop_h,
                             crop_w=crop_w, flip=do_flip, image_size=self.image_size),)
+            if getattr(self, "event_denoise_ms", 0):
+                result[3].update(event_denoise_ms=self.event_denoise_ms,
+                                 event_denoise_time_unit=self.event_denoise_time_unit)
         return result
 
     def _scale_event(self, event, scale):
@@ -409,11 +419,20 @@ class SDEEventFilmDataset(Dataset):
         # 在 int64 精度下先转为相对时间，避免绝对时间戳转 float32 后低位丢失。
         event_start = crop_event[0, 0].clone()
         crop_event[:, 0] -= event_start
+        if getattr(self, "event_denoise_ms", 0):
+            from dataloaders.event_denoising import spatiotemporal_support_mask
+            # 先固定原始裁区时钟；过滤后不能用残余事件重新拉伸 bin 边界。
+            bounds = (crop_event[0, 0].clone(), crop_event[-1, 0].clone())
+            keep = spatiotemporal_support_mask(crop_event.numpy(), crop_h, crop_w,
+                                               self.event_denoise_ms, self.event_denoise_time_unit)
+            return self._generate_voxel_grid(crop_event[torch.from_numpy(keep)], crop_h, crop_w,
+                                             time_bounds=bounds)
         return self._generate_voxel_grid(crop_event, crop_h, crop_w)
 
-    def _generate_voxel_grid(self, event, height, width):
-        event_start = event[0, 0]
-        event_end = event[-1, 0]
+    def _generate_voxel_grid(self, event, height, width, time_bounds=None):
+        if not event.numel():
+            return torch.zeros(self.event_channels, height, width, dtype=torch.float32)
+        event_start, event_end = (event[0, 0], event[-1, 0]) if time_bounds is None else time_bounds
         relative_t = event[:, 0] - event_start
         # 此处时间戳已经相对化，可安全转换为 float32 计算时间 bin。
         denom = torch.clamp((event_end - event_start).to(torch.float32), min=1.0)
