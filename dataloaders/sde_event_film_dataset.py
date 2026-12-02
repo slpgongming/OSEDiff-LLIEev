@@ -59,10 +59,27 @@ class SDEEventFilmDataset(Dataset):
         self.root_dir = root_dir or getattr(args, "train_data_root")
         self.image_size = int(getattr(args, "image_size", 256))
         self.event_bins = int(getattr(args, "event_bins", 5))
-        self.event_channels = int(getattr(args, "event_channels", self.event_bins))
-        if self.event_channels != self.event_bins:
+        self.event_representation = str(getattr(args, "event_representation", "signed5")).strip().lower()
+        if self.event_representation not in {"signed5", "polarity10"}:
             raise ValueError(
-                "当前实现参考 references/eglol.py，要求 event_channels == event_bins。"
+                f"Unsupported event_representation={self.event_representation!r}; use signed5 or polarity10."
+            )
+        default_channels = 2 * self.event_bins if self.event_representation == "polarity10" else self.event_bins
+        self.event_channels = int(getattr(args, "event_channels", default_channels))
+        if self.event_representation == "signed5" and self.event_channels != self.event_bins:
+            raise ValueError(
+                "当前实现参考 references/eglol.py，signed5 模式要求 event_channels == event_bins。"
+            )
+        if self.event_representation == "polarity10" and self.event_channels != 2 * self.event_bins:
+            raise ValueError(
+                f"polarity10 模式要求 event_channels == 2 * event_bins ({2 * self.event_bins})，收到 {self.event_channels}。"
+            )
+        self.eval_spatial_protocol = str(getattr(args, "eval_spatial_protocol", "auto")).strip().upper()
+        if self.eval_spatial_protocol == "AUTO":
+            self.eval_spatial_protocol = "auto"
+        if self.eval_spatial_protocol not in {"auto", "R", "C", "F"}:
+            raise ValueError(
+                f"Unsupported eval_spatial_protocol={self.eval_spatial_protocol!r}; use auto, R, C, or F."
             )
         # 两条事件分支保持固定的 5 通道输入，但可以独立压缩有效时间 bin 数。
         # n=1 会把全部事件累加到 channel/bin 0，用于复现旧版 timestamp float32
@@ -89,8 +106,15 @@ class SDEEventFilmDataset(Dataset):
             getattr(args, "return_raw_event_voxel", False)
         )
         from dataloaders.sdsd_preprocessing import find_sdsd_root
+        from dataloaders.scene_split_utils import resolve_allowed_scenes
         self.is_sdsd = find_sdsd_root(self.root_dir) is not None
+        self.allowed_scenes = resolve_allowed_scenes(
+            getattr(args, "scene_split", None),
+            getattr(args, "scene_subset", "all"),
+        )
         self.samples = self._scan_samples(self.root_dir)
+        if self.allowed_scenes is not None:
+            self.samples = [s for s in self.samples if s.scene_name in self.allowed_scenes]
         if not self.samples:
             raise RuntimeError(f"No SDE samples found under: {self.root_dir}")
         print(
@@ -131,13 +155,18 @@ class SDEEventFilmDataset(Dataset):
         normal_t = transforms.ToTensor()(normal_img)
 
         # 裁剪、翻转和直角旋转共享同一组参数，保证 RGB、GT、各事件视图对齐。
+        need_geometry = (
+            self.return_geometry
+            or self.polarity_refinement
+            or self.event_representation == "polarity10"
+        )
         processed = self._aligned_preprocess(
             low_t=low_t,
             normal_t=normal_t,
             raw_or_voxel=raw_or_voxel,
             width=width,
             height=height,
-            return_geometry=self.return_geometry or self.polarity_refinement,
+            return_geometry=need_geometry,
         )
         low_t, normal_t, event_t = processed[:3]
 
@@ -148,23 +177,32 @@ class SDEEventFilmDataset(Dataset):
         normal_t = TF.normalize(normal_t, mean=[0.5], std=[0.5])
         if self.event_ablation_mode == "zero":
             event_t = torch.zeros_like(event_t)
-        # 同一份原始 5-bin voxel 在归一化前分别重排，确保 cLoRA 与 RGB-event
-        # encoder 可以独立复现实验条件，同时两路的输入通道数始终为 event_bins=5。
-        # edge loss 只使用跨 bin 的空间活动区域，因此继续保存未压缩 voxel，避免
-        # 两个模型输入分支选择不同 n 时让辅助损失的空间监督也随之漂移。
         raw_event_t = event_t
-        clora_event_t = self._concentrate_event_voxel(
-            event_t, self.clora_event_active_bins
-        )
-        events_clora = self._normalize_event_voxel(clora_event_t)
-        if self.polarity_refinement:
+        if self.event_representation == "polarity10":
             from dataloaders.sde_event_structure_dataset import refinement_polarity_voxel
-            events_refinement = refinement_polarity_voxel(raw_or_voxel, processed[3])
+            events_clora = refinement_polarity_voxel(raw_or_voxel, processed[3])
             if self.event_ablation_mode == "zero":
-                events_refinement.zero_()
+                events_clora.zero_()
+            events_refinement = events_clora.clone() if self.polarity_refinement else self._normalize_event_voxel_refinement(
+                self._concentrate_event_voxel(event_t, self.rgb_event_active_bins)
+            )
         else:
-            refinement_event_t = self._concentrate_event_voxel(event_t, self.rgb_event_active_bins)
-            events_refinement = self._normalize_event_voxel_refinement(refinement_event_t)
+            # 同一份原始 5-bin voxel 在归一化前分别重排，确保 cLoRA 与 RGB-event
+            # encoder 可以独立复现实验条件，同时两路的输入通道数始终为 event_bins=5。
+            # edge loss 只使用跨 bin 的空间活动区域，因此继续保存未压缩 voxel，避免
+            # 两个模型输入分支选择不同 n 时让辅助损失的空间监督也随之漂移。
+            clora_event_t = self._concentrate_event_voxel(
+                event_t, self.clora_event_active_bins
+            )
+            events_clora = self._normalize_event_voxel(clora_event_t)
+            if self.polarity_refinement:
+                from dataloaders.sde_event_structure_dataset import refinement_polarity_voxel
+                events_refinement = refinement_polarity_voxel(raw_or_voxel, processed[3])
+                if self.event_ablation_mode == "zero":
+                    events_refinement.zero_()
+            else:
+                refinement_event_t = self._concentrate_event_voxel(event_t, self.rgb_event_active_bins)
+                events_refinement = self._normalize_event_voxel_refinement(refinement_event_t)
 
         output = {
             "conditioning_pixel_values": low_t,
@@ -288,7 +326,7 @@ class SDEEventFilmDataset(Dataset):
         if sample.whole_event_path is not None:
             events = self._read_npz_event(sample.whole_event_path)
             return self._slice_whole_event(events, sample)
-        if self.polarity_refinement:
+        if self.polarity_refinement or self.event_representation == "polarity10":
             return torch.empty(0, 4, dtype=torch.long)
         # 没有事件文件时返回全零体素，便于调试数据路径，但训练日志会显示 event_activity=0。
         with Image.open(sample.low_path) as img:
@@ -363,13 +401,26 @@ class SDEEventFilmDataset(Dataset):
             do_flip = augmentation == 4
             rot90_k = augmentation if augmentation < 4 else 0
         else:
-            # SDSD 按 EvLight 直接中心裁 image_size；SDE 保持原中心方形再缩放。
-            crop_size = self.image_size if self.is_sdsd else min(height, width)
-            if crop_size > min(height, width):
-                raise ValueError('Test crop exceeds image dimensions.')
-            top = (height - crop_size) // 2
-            left = (width - crop_size) // 2
-            crop_h = crop_w = crop_size
+            protocol = self.eval_spatial_protocol
+            if protocol == "auto":
+                protocol = "C" if self.is_sdsd else "R"
+            if protocol == "F":
+                # 全图原分辨率协议：不裁剪、不缩放到方形，供 ELoRA v2 任意长宽比推理使用。
+                top, left = 0, 0
+                crop_h, crop_w = height, width
+            elif protocol == "C":
+                crop_size = self.image_size
+                if crop_size > min(height, width):
+                    raise ValueError('Test crop exceeds image dimensions.')
+                top = (height - crop_size) // 2
+                left = (width - crop_size) // 2
+                crop_h = crop_w = crop_size
+            else:
+                # R 协议：中心方形裁剪再缩放至 image_size x image_size。
+                crop_size = min(height, width)
+                top = (height - crop_size) // 2
+                left = (width - crop_size) // 2
+                crop_h = crop_w = crop_size
             do_flip = False
             rot90_k = 0
 
@@ -387,16 +438,17 @@ class SDEEventFilmDataset(Dataset):
             normal_crop = torch.rot90(normal_crop, rot90_k, dims=(-2, -1))
             event_crop = torch.rot90(event_crop, rot90_k, dims=(-2, -1))
 
-        if crop_h != self.image_size or crop_w != self.image_size:
-            low_crop = F.interpolate(low_crop.unsqueeze(0), size=(self.image_size, self.image_size), mode="bilinear", align_corners=False)[0]
-            normal_crop = F.interpolate(normal_crop.unsqueeze(0), size=(self.image_size, self.image_size), mode="bilinear", align_corners=False)[0]
-            event_crop = F.interpolate(event_crop.unsqueeze(0), size=(self.image_size, self.image_size), mode="nearest")[0]
+        target_size = None if (self.split != "train" and self.eval_spatial_protocol == "F") else self.image_size
+        if target_size is not None and (crop_h != target_size or crop_w != target_size):
+            low_crop = F.interpolate(low_crop.unsqueeze(0), size=(target_size, target_size), mode="bilinear", align_corners=False)[0]
+            normal_crop = F.interpolate(normal_crop.unsqueeze(0), size=(target_size, target_size), mode="bilinear", align_corners=False)[0]
+            event_crop = F.interpolate(event_crop.unsqueeze(0), size=(target_size, target_size), mode="nearest")[0]
         result = (low_crop, normal_crop, event_crop)
         if return_geometry:
             # 记录已抽取的几何参数，供 idea9 双极性/结构视图复用，禁止重新抽样。
             result += (dict(scale=scale, top=top, left=left, crop_h=crop_h,
                             crop_w=crop_w, flip=do_flip, rot90_k=rot90_k,
-                            image_size=self.image_size),)
+                            image_size=target_size),)
             if getattr(self, "event_denoise_ms", 0):
                 result[3].update(event_denoise_ms=self.event_denoise_ms,
                                  event_denoise_time_unit=self.event_denoise_time_unit)
@@ -415,7 +467,7 @@ class SDEEventFilmDataset(Dataset):
         if event.ndim == 3:
             return event[:, top:top + crop_h, left:left + crop_w].float()
         if event.numel() == 0:
-            return torch.zeros(self.event_channels, crop_h, crop_w, dtype=torch.float32)
+            return torch.zeros(self.event_bins, crop_h, crop_w, dtype=torch.float32)
 
         # raw event 格式为 [t,x,y,p]。EGLol 中 x/y 命名有些混乱，这里按常规 x=列, y=行。
         x = event[:, 1]
@@ -423,7 +475,7 @@ class SDEEventFilmDataset(Dataset):
         mask = (x >= left) & (x < left + crop_w) & (y >= top) & (y < top + crop_h)
         crop_event = event[mask].clone()
         if crop_event.numel() == 0:
-            return torch.zeros(self.event_channels, crop_h, crop_w, dtype=torch.float32)
+            return torch.zeros(self.event_bins, crop_h, crop_w, dtype=torch.float32)
         crop_event[:, 1] -= left
         crop_event[:, 2] -= top
         # 在 int64 精度下先转为相对时间，避免绝对时间戳转 float32 后低位丢失。
@@ -441,7 +493,7 @@ class SDEEventFilmDataset(Dataset):
 
     def _generate_voxel_grid(self, event, height, width, time_bounds=None):
         if not event.numel():
-            return torch.zeros(self.event_channels, height, width, dtype=torch.float32)
+            return torch.zeros(self.event_bins, height, width, dtype=torch.float32)
         event_start, event_end = (event[0, 0], event[-1, 0]) if time_bounds is None else time_bounds
         relative_t = event[:, 0] - event_start
         # 此处时间戳已经相对化，可安全转换为 float32 计算时间 bin。
@@ -453,7 +505,7 @@ class SDEEventFilmDataset(Dataset):
         ep = event[:, 3].float()
         ep[ep == 0] = -1.0
 
-        voxel = torch.zeros(self.event_channels, height, width, dtype=torch.float32)
+        voxel = torch.zeros(self.event_bins, height, width, dtype=torch.float32)
         voxel.index_put_((ch, ey, ex), ep, accumulate=True)
         return voxel
 

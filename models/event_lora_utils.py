@@ -29,8 +29,9 @@ def get_parent_module(root, module_name):
 
 
 def iter_event_lora_modules(model):
+    from models.elora_v2 import DecoupledEventLoRAWrapper
     for name, module in model.named_modules():
-        if isinstance(module, SpatialRGBEventLoRALinear):
+        if isinstance(module, (SpatialRGBEventLoRALinear, DecoupledEventLoRAWrapper)):
             yield name, module
 
 
@@ -253,7 +254,12 @@ def set_modulation_enabled_for_all_event_lora(unet, enabled):
 
 
 def set_event_lora_trainable(unet, train_lora=False, train_modulation=True):
+    from models.elora_v2 import DecoupledEventLoRAWrapper
     for _, module in iter_event_lora_modules(unet):
+        if isinstance(module, DecoupledEventLoRAWrapper):
+            # ELoRA v2 不触碰 wrapped 内的 base 或 PEFT 普通 LoRA，仅控制独立事件分支。
+            module.event_branch.requires_grad_(bool(train_modulation))
+            continue
         module.base_linear.requires_grad_(False)
         module.lora_down.requires_grad_(train_lora)
         module.lora_up.requires_grad_(train_lora)
@@ -294,11 +300,14 @@ def _total_variation(x):
 
 def collect_event_lora_regularization(unet, device, *, compute_mod=True, compute_smooth=True):
     """按需计算调制增量平方/TV与事件头 L2；保留原有聚合尺度。"""
+    from models.elora_v2 import DecoupledEventLoRAWrapper
     smooth = torch.zeros((), device=device)
     mod = torch.zeros((), device=device)
     count = 0
     seen = set()
     for _, module in iter_event_lora_modules(unet):
+        if isinstance(module, DecoupledEventLoRAWrapper):
+            continue
         z_delta = module.last_z_delta
         if z_delta is not None:
             z_delta = z_delta.to(device=device, dtype=torch.float32)
@@ -330,6 +339,7 @@ def event_lora_state_keys():
         "lora_up",
         "modulator",
         "_event_lora_shared_heads",
+        "event_branch.",
         # 兼容旧 idea2 Event-FiLM checkpoint 的 key。
         "event_proj",
         "z_proj",

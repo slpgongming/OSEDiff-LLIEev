@@ -40,8 +40,15 @@ class LowLightDataset(torch.utils.data.Dataset):
         normal_list = []
         # low_light_subdir may contain a redundant prefix like "i_n/" when passed via CLI.
         # Strip any leading "i_n/" or "i_n\\" to get the actual subfolder name.
+        from dataloaders.scene_split_utils import resolve_allowed_scenes
+        allowed_scenes = resolve_allowed_scenes(
+            getattr(args, "scene_split", None),
+            getattr(args, "scene_subset", "all"),
+        )
         _actual_sub = args.low_light_subdir.replace("i_n/", "").replace("i_n\\", "")
         for scene_dir in sorted(os.listdir(args.train_data_root)):
+            if allowed_scenes is not None and scene_dir not in allowed_scenes:
+                continue
             scene_path = os.path.join(args.train_data_root, scene_dir)
             if not os.path.isdir(scene_path):
                 continue
@@ -57,6 +64,8 @@ class LowLightDataset(torch.utils.data.Dataset):
         # Also support jpg if no png found
         if len(low_list) == 0:
             for scene_dir in sorted(os.listdir(args.train_data_root)):
+                if allowed_scenes is not None and scene_dir not in allowed_scenes:
+                    continue
                 scene_path = os.path.join(args.train_data_root, scene_dir)
                 if not os.path.isdir(scene_path):
                     continue

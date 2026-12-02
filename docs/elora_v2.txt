@@ -1,0 +1,75 @@
+# ELoRA v2（`elora-v2` 分支）设计说明与运行指南
+
+## 1. 核心改进
+
+1. **保留全部 Stage 1 普通 UNet LoRA 激活（`down,mid,up`）**：不再为了“让事件输出变大”而关闭普通 LoRA，也不再依赖 `LightContributor` 补丁或双权重拼接。
+2. **解耦独立事件子空间（`DecoupledEventLoRAWrapper`）**：
+   - 不拆改原 PEFT `LoraLinear` / `LoraConv2d`，直接外层包裹叠加独立低秩分支；
+   - 默认 `elora_rank=16`、`elora_alpha=4.0`（rsLoRA 缩放 $\alpha / \sqrt{r} = 1.0$，去除 `0.1` 衰减）；
+   - **仅对最终升维矩阵 `lora_up_ev` 单点零初始化**，Step 0 严格等价 Stage 1，Step 0 反向即获 $O(1)$ 梯度；
+   - 配合 **LoRA+ 非对称学习率**（`--learning_rate_event_up 3e-4`、`--learning_rate_event 1e-4`）。
+3. **逐层私有头 + 零保真 10 通道事件编码器（`ZeroPreservingEventEncoder`）**：
+   - 复用 `idea9` 正负极性分离 10 通道 `log1p` 体素（`--event_representation polarity10`）；
+   - 全部无偏置卷积 + 逐像素通道 `PixelRMSNorm` + `SiLU`，严格满足 $E = 0 \implies e_s \equiv 0$；
+   - 取消跨层共享 4D 头，每层私有轻量注意力头（`mod_channels=32`, 4 头）。
+4. **零锚点掩码局部交叉注意力（`ZeroAnchoredWindowCrossAttention`）**：
+   - 仅对有事件像素分配有限 logit，空像素与 padding 置 $-\infty$；
+   - 追加可学习零锚点令牌 $(k_0, v_0 \equiv 0)$ 与 $3\times 3$ 邻域物理活跃门控，数学保证无事件/静态区零泄漏，并可抑制孤立暗电流噪点。
+5. **注入位点与非方形全图 `F` 协议**：
+   - 默认注入 **stride 8 & 16**（跳过 `mid_block` `4×4` 底层），按相对 stride 键（`s8, s16`）与 `Transformer2DModel` 动态 `(H, W)` hook 索引；
+   - 主推荐目标：`--event_lora_targets proj_in,proj_out`（别名 `proj`）；
+   - 默认对比目标：`--event_lora_targets q,v,out`（别名 `attn_compare`）；
+   - 测试支持 `--eval_spatial_protocol F`，自动对 `346×260` 反射填充 RGB、零填充事件到 64 倍数，输出裁回原尺寸。
+6. **防模态懒惰训练机制（在普通 LoRA 全激活下驱动事件分支收敛）**：
+   - 事件区定向 RGB 退化增广（`--rgb_deg_prob_start 0.7 --rgb_deg_prob_end 0.3`）；
+   - 活跃区归一化重建与梯度损失（`--lambda_ev_focus 0.5`，去除单点 `amax` 与整图均值稀释）；
+   - 错位/噪声事件门控拒止（`--shuffled_event_prob 0.15 --lambda_shuffled_gate 0.05`）；
+   - 关闭旧 `lambda_mod` / `lambda_smooth` 零吸引子正则；
+   - 全流程支持 `--scene_split scene_split.json --scene_subset train`（含 Stage 1 `train_osediff_lle.py`），根除场景泄漏。
+
+## 2. 推荐训练流程
+
+### 可选前置：无泄漏早停 Stage 1（若需替换过拟合 94k 底座）
+```bash
+accelerate launch --multi_gpu --num_processes 2 --mixed_precision fp16 train_osediff_lle.py \
+  --pretrained_model_name_or_path /PATH/stable-diffusion-2-1-base \
+  --train_data_root /PATH/SDE_indoor/train \
+  --scene_split scene_split.json --scene_subset train \
+  --image_size 256 --train_batch_size 4 --gradient_accumulation_steps 1 \
+  --max_train_steps 20000 --checkpointing_steps 2000 \
+  --train_timestep_range 500 --output_dir /PATH/stage1_clean
+```
+
+### Stage 2A：ELoRA v2 事件对齐预热（保持普通 LoRA 全激活且冻结）
+- 主方案（`proj_in,proj_out`）：
+```bash
+TARGETS=proj_in,proj_out bash train_scripts/train_elora_v2_pilot.sh
+```
+- 默认对比方案（`q,v,out`）：
+```bash
+TARGETS=q,v,out bash train_scripts/train_elora_v2_pilot.sh
+```
+
+### Stage 2B：协同微调（低学习率解冻普通 LoRA，退化概率退火）
+从 Stage 2A checkpoint 使用 `--init_from_event_checkpoint` 启动，并设置：
+`--stage 3 --unet_lora_active_parts down,mid,up --unet_lora_trainable_parts down,mid,up --learning_rate_lora 1e-5 --rgb_deg_prob_start 0.35 --rgb_deg_prob_end 0.15`。
+
+## 3. Pilot 因果验收测试命令
+
+```bash
+python test_event_film_lora_osediff.py \
+  --pretrained_model_name_or_path /PATH/stable-diffusion-2-1-base \
+  --osediff_path /PATH/elora_v2_pilot/checkpoints/model_5000.pkl \
+  --input_image /PATH/SDE_indoor/test \
+  --output_dir /PATH/elora_v2_eval_F \
+  --event_lora_variant elora_v2 --event_lora_targets auto \
+  --elora_rank 16 --elora_alpha 4.0 --elora_strides 8,16 \
+  --unet_lora_parts down,mid,up \
+  --generator_timestep 500 --eval_spatial_protocol F \
+  --ablation_modes rgb,correct,zero,shuffled --mixed_precision fp16
+```
+
+重点检查终端汇总与 CSV：
+1. `max(|zero - rgb|) == 0.0`（严格零事件不变性）；
+2. `active_pixel_diff_255` 明显增长（如 `3~12 / 255`），`inactive_pixel_diff_255` 接近 `0`；
+3. 在未见场景上满足 `correct > zero >= shuffled`。

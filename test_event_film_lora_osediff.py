@@ -10,11 +10,22 @@ from dataclasses import dataclass, field
 
 import pyiqa
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from torchvision import transforms
 
 from dataloaders.sde_event_film_dataset import SDEEventFilmDataset
-from osediff_event_film import OSEDiffEventFiLMTest, parse_unet_lora_parts
+from dataloaders.scene_split_utils import add_scene_split_arguments
+from models.elora_v2 import parse_elora_v2_targets
+from models.event_encoder_v2 import parse_elora_strides
+from models.event_lora_utils import set_modulation_enabled_for_all_event_lora
+from osediff_event_film import (
+    LIGHT_CONTRIBUTOR_PARTS,
+    OSEDiffEventFiLMTest,
+    UNET_LORA_PARTS,
+    is_elora_v2_variant,
+    parse_unet_lora_parts,
+)
 from models.event_film_lora import parse_event_lora_targets
 from my_utils.quality_metrics import (
     METRIC_NAMES, build_quality_metrics, compute_quality_metrics, format_quality_metrics,
@@ -156,13 +167,19 @@ def save_event_activity(events, path):
     Image.fromarray((activity.cpu().numpy() * 255).astype("uint8")).save(path)
 
 
-def build_ablation_event(events, mode):
-    # All ablation inputs keep the same [B, event_bins, H, W] shape expected by
+def build_ablation_event(events, mode, shuffled_events=None):
+    # All ablation inputs keep the same [B, C_event, H, W] shape expected by
     # the event encoder.  Only the event evidence content changes.
     if mode == "correct":
         return events
-    if mode == "zero":
+    if mode in {"zero", "rgb"}:
         return torch.zeros_like(events)
+    if mode == "shuffled":
+        if shuffled_events is None:
+            raise ValueError("shuffled ablation mode requires shuffled_events.")
+        if shuffled_events.shape[-2:] != events.shape[-2:]:
+            return F.interpolate(shuffled_events, size=events.shape[-2:], mode="nearest")
+        return shuffled_events
     raise ValueError(f"Unknown ablation mode: {mode}")
 
 
@@ -185,7 +202,7 @@ def parse_ablation_modes(value):
         raise ValueError("--ablation_modes must contain at least one mode.")
     if len(modes) != len(set(modes)):
         raise ValueError(f"--ablation_modes contains duplicate modes: {modes}")
-    invalid_modes = sorted(set(modes) - {"correct", "zero"})
+    invalid_modes = sorted(set(modes) - {"correct", "zero", "shuffled", "rgb"})
     if invalid_modes:
         raise ValueError(f"Unknown ablation modes: {invalid_modes}")
     return modes
@@ -333,13 +350,15 @@ def parse_args():
     add_event_denoising_arguments(parser)
     from dataloaders.sdsd_preprocessing import add_sdsd_arguments
     add_sdsd_arguments(parser)
-    parser.add_argument("--event_lora_targets", type=lambda value: parse_event_lora_targets(value, allow_auto=True), default="auto",
-                        help="auto reads the Event checkpoint; otherwise select none, all, or a q,k,v,out subset.")
+    add_scene_split_arguments(parser)
+    parser.add_argument("--event_lora_targets", type=str, default="auto",
+                        help="auto reads the Event checkpoint; legacy: q,k,v,out; elora_v2: proj_in,proj_out,q,k,v,out.")
     parser.add_argument("--stage", type=int, choices=[2, 3], default=2,
         help="Stage label for logging/output semantics; checkpoint content is selected by --osediff_path.")
     parser.add_argument(
-        "--unet_lora_parts", type=parse_unet_lora_parts, default=("up_blocks.3", "conv_out"),
-        help="推理时激活的普通 UNet LoRA 分组：none、LightContributor 或 down,mid,up,up_blocks.3,conv_out 的子集；默认 LightContributor（up_blocks.3+conv_out）。Event-LoRA 始终启用。",
+        "--unet_lora_parts", type=str, default=None,
+        help="推理时激活的普通 UNet LoRA 分组：none、LightContributor 或 down,mid,up,up_blocks.3,conv_out；"
+             "未指定时 elora_v2 默认 down,mid,up，旧变体默认 LightContributor。",
     )
     parser.add_argument("--input_image", "-i", type=str, required=True,
         help="SDE test root with scene/low and scene/normal folders.")
@@ -350,8 +369,21 @@ def parse_args():
     parser.add_argument("--fixed_prompt", type=str, default="high quality, bright, detailed photo")
     parser.add_argument("--neg_prompt", type=str, default="")
     parser.add_argument("--image_size", type=int, default=256)
+    parser.add_argument(
+        "--eval_spatial_protocol",
+        type=str,
+        default="auto",
+        choices=["auto", "R", "C", "F"],
+        help="空间评测协议：auto 沿用历史行为；F 保留原始全图分辨率（例如 346x260）。",
+    )
     parser.add_argument("--event_bins", type=int, default=5)
-    parser.add_argument("--event_channels", type=int, default=5)
+    parser.add_argument(
+        "--event_representation",
+        type=str,
+        default="auto",
+        choices=["auto", "signed5", "polarity10"],
+    )
+    parser.add_argument("--event_channels", type=int, default=None)
     parser.add_argument(
         "--clora_event_active_bins", type=int, default=5,
         help="cLoRA 输入使用的前置有效 event bin 数；1 将全部事件聚集到 bin 0，通道数仍为 5。",
@@ -374,8 +406,15 @@ def parse_args():
             "cbam_output_gate",
             "residual_cross_attn",
             "residual_cross_attn_bax",
+            "elora_v2",
+            "decoupled_zero_attn",
         ],
     )
+    parser.add_argument("--elora_rank", type=int, default=16)
+    parser.add_argument("--elora_alpha", type=float, default=4.0)
+    parser.add_argument("--elora_strides", type=parse_elora_strides, default=("s8", "s16"))
+    parser.add_argument("--elora_activity_tau", type=float, default=1.0)
+    parser.add_argument("--vae_encode_mode", type=str, default="auto", choices=["auto", "sample", "mode"])
     parser.add_argument("--event_lora_cbam_reduction", type=int, default=8)
     parser.add_argument(
         "--event_lora_cbam_spatial_kernel", type=int, default=7, choices=[3, 7]
@@ -403,7 +442,25 @@ def parse_args():
     )
     parser.add_argument("--_worker_mode", type=str, default="", help=argparse.SUPPRESS)
     parser.add_argument("--save_debug_vis", action="store_true")
-    return parser.parse_args()
+    args = parser.parse_args()
+
+    is_v2 = is_elora_v2_variant(args.event_lora_variant)
+    if is_v2:
+        args.event_lora_variant = "elora_v2"
+        args.event_lora_targets = parse_elora_v2_targets(args.event_lora_targets, allow_auto=True)
+    else:
+        args.event_lora_targets = parse_event_lora_targets(args.event_lora_targets, allow_auto=True)
+    if args.unet_lora_parts is None:
+        args.unet_lora_parts = UNET_LORA_PARTS if is_v2 else LIGHT_CONTRIBUTOR_PARTS
+    else:
+        args.unet_lora_parts = parse_unet_lora_parts(args.unet_lora_parts)
+    if args.event_representation == "auto":
+        args.event_representation = "polarity10" if is_v2 else "signed5"
+    if args.event_channels is None:
+        args.event_channels = 2 * args.event_bins if args.event_representation == "polarity10" else args.event_bins
+    if args.vae_encode_mode == "auto":
+        args.vae_encode_mode = "mode" if is_v2 else "sample"
+    return args
 
 
 def main(args):
@@ -423,6 +480,9 @@ def main(args):
     per_image_rows = []
     scene_stats = defaultdict(lambda: defaultdict(MetricAccumulator))
     overall_stats = defaultdict(MetricAccumulator)
+    active_diff_255_vals = []
+    inactive_diff_255_vals = []
+    max_zero_vs_rgb_diff = 0.0
     for idx in range(len(dataset)):
         sample = dataset[idx]
         scene_name = sample["scene_name"]
@@ -432,16 +492,27 @@ def main(args):
         lq = sample["conditioning_pixel_values"].unsqueeze(0).to(device)
         gt = sample["output_pixel_values"].unsqueeze(0).to(device)
         events = sample["events"].unsqueeze(0).to(device)
+        shuffled_events = None
+        if "shuffled" in modes and len(dataset) >= 2:
+            donor_idx = (idx + max(1, len(dataset) // 2)) % len(dataset)
+            shuffled_events = dataset[donor_idx]["events"].unsqueeze(0).to(device)
         low_pil = tensor_to_pil(lq[0])
         gt_pil = tensor_to_pil(gt[0])
         if fid_evaluator is not None:
             fid_evaluator.add_ground_truth(idx, gt_pil)
 
+        preds_by_mode = {}
         for mode in modes:
-            event_input = build_ablation_event(events, mode)
-
-            with torch.inference_mode():
-                pred = model(lq, event_input, prompt=args.fixed_prompt)
+            event_input = build_ablation_event(events, mode, shuffled_events=shuffled_events)
+            if mode == "rgb":
+                set_modulation_enabled_for_all_event_lora(model.gen.unet, False)
+            try:
+                with torch.inference_mode():
+                    pred = model(lq, event_input, prompt=args.fixed_prompt)
+            finally:
+                if mode == "rgb":
+                    set_modulation_enabled_for_all_event_lora(model.gen.unet, True)
+            preds_by_mode[mode] = pred.detach().float()
 
             out_dir = os.path.join(args.output_dir, mode, scene_name)
             os.makedirs(out_dir, exist_ok=True)
@@ -474,14 +545,33 @@ def main(args):
                 "event_active_l1": active_l1,
                 "dgamma_abs_mean": debug_stats.get("dgamma_abs_mean", 0.0),
                 "dbeta_abs_mean": debug_stats.get("dbeta_abs_mean", 0.0),
-                "delta_z_abs_mean": debug_stats.get("delta_z_abs_mean", 0.0),
+                "delta_z_abs_mean": debug_stats.get("delta_z_abs_mean", debug_stats.get("delta_abs_mean", 0.0)),
                 "gate_mean": debug_stats.get("gate_mean", 0.0),
+                "gate_active_mean": debug_stats.get("gate_active_mean", 0.0),
+                "gate_inactive_mean": debug_stats.get("gate_inactive_mean", 0.0),
+                "null_attn_mean": debug_stats.get("null_attn_mean", 0.0),
                 "result_path": result_path,
             })
             print(
                 f"[{idx + 1}/{len(dataset)}] {mode}/{scene_name}/{prefix} | "
                 f"{format_quality_metrics(metric_values)} | event_L1={active_l1:.6f}"
             )
+
+        if "zero" in preds_by_mode and "rgb" in preds_by_mode:
+            max_zero_vs_rgb_diff = max(
+                max_zero_vs_rgb_diff,
+                float((preds_by_mode["zero"] - preds_by_mode["rgb"]).abs().max().item()),
+            )
+        if "correct" in preds_by_mode and "zero" in preds_by_mode:
+            diff_255 = (
+                (preds_by_mode["correct"].clamp(-1, 1) - preds_by_mode["zero"].clamp(-1, 1)).abs().mean(dim=1, keepdim=True)
+                * 127.5
+            )
+            act_mask = events.float().abs().sum(dim=1, keepdim=True) > 0
+            if act_mask.any():
+                active_diff_255_vals.append(float(diff_255[act_mask].mean().item()))
+            if (~act_mask).any():
+                inactive_diff_255_vals.append(float(diff_255[~act_mask].mean().item()))
 
     metrics_dir = args.output_dir
     if args._worker_mode:
@@ -495,7 +585,8 @@ def main(args):
     per_image_fields = [
         "mode", "scene", "prefix", "frame_id", *METRIC_NAMES,
         "event_active_l1", "dgamma_abs_mean", "dbeta_abs_mean",
-        "delta_z_abs_mean", "gate_mean", "result_path",
+        "delta_z_abs_mean", "gate_mean", "gate_active_mean",
+        "gate_inactive_mean", "null_attn_mean", "result_path",
     ]
     scene_fields = ["mode", "scene", "count", *METRIC_NAMES]
     overall_fields = ["mode", "count", *METRIC_NAMES]
@@ -524,6 +615,15 @@ def main(args):
             f"{row['mode']} (n={row['count']}): "
             f"{format_quality_metrics(row)}{fid_text}"
         )
+
+    if active_diff_255_vals or inactive_diff_255_vals or ("zero" in modes and "rgb" in modes):
+        print("\n===== Event Path Localization & Zero-Invariance Diagnostics =====")
+        if "zero" in modes and "rgb" in modes:
+            print(f"max(|zero - rgb|): {max_zero_vs_rgb_diff:.8f}")
+        if active_diff_255_vals:
+            print(f"active_pixel_diff_255 (correct vs zero): {sum(active_diff_255_vals) / len(active_diff_255_vals):.4f}")
+        if inactive_diff_255_vals:
+            print(f"inactive_pixel_diff_255 (correct vs zero): {sum(inactive_diff_255_vals) / len(inactive_diff_255_vals):.4f}")
 
     print(f"[Done] Per-image metrics: {per_image_csv}")
     print(f"[Done] Per-scene metrics: {scene_csv}")

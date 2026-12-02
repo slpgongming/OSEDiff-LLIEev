@@ -111,6 +111,8 @@ def parse_args(input_args=None):
     # --- Paths ---
     parser.add_argument("--train_data_root", type=str, required=True,
         help="Root directory of the SDE dataset (contains i_n/ subfolder)")
+    from dataloaders.scene_split_utils import add_scene_split_arguments
+    add_scene_split_arguments(parser)
     parser.add_argument("--low_light_subdir", type=str, default="i_n/low",
         help="Subdirectory name for low-light images, relative to train_data_root")
     parser.add_argument("--normal_subdir", type=str, default="i_n/normal",

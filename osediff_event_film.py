@@ -14,6 +14,15 @@ from safetensors.torch import load_file
 import json
 
 from models.event_encoder import EventEncoder
+from models.event_encoder_v2 import ZeroPreservingEventEncoder, parse_elora_strides
+from models.elora_v2 import (
+    DecoupledEventLoRAWrapper,
+    ELoRAV2Config,
+    ELORA_V2_DEFAULT_TARGETS,
+    ELORA_V2_TARGET_SUFFIXES,
+    parse_elora_v2_targets,
+)
+from models.elora_v2_utils import get_elora_v2_param_groups, install_elora_v2
 from models.event_film_lora import EventLoRAConfig, SpatialRGBEventLoRALinear, normalize_event_lora_variant, parse_event_lora_targets
 from models.rgb_event_encoder import RGBEventEncoder
 from models.idea9_rgb_event_encoder import PolarityRGBEventEncoder
@@ -91,17 +100,79 @@ def validate_unet_lora_training_parts(active, trainable):
     return active, trainable
 
 
+def is_elora_v2_variant(variant):
+    return str(variant or "").strip().lower() in {"elora_v2", "decoupled_zero_attn"}
+
+
+def is_elora_v2_config(config):
+    return isinstance(config, ELoRAV2Config) or is_elora_v2_variant(getattr(config, "variant", None))
+
+
+def _detach_event_feats(event_feats):
+    if isinstance(event_feats, dict):
+        return {k: _detach_event_feats(v) for k, v in event_feats.items()}
+    if isinstance(event_feats, torch.Tensor):
+        return event_feats.detach()
+    return event_feats
+
+
+def pad_to_multiple(tensor, multiple=64, mode="reflect"):
+    """将 [B, C, H, W] 张量右下填充到 multiple 的整数倍；事件必须用 zero (constant) 填充。"""
+    height, width = int(tensor.shape[-2]), int(tensor.shape[-1])
+    pad_h = (multiple - height % multiple) % multiple
+    pad_w = (multiple - width % multiple) % multiple
+    if pad_h == 0 and pad_w == 0:
+        return tensor, (height, width)
+    if mode == "reflect" and (pad_h >= height or pad_w >= width):
+        mode = "replicate"
+    if mode == "constant":
+        padded = F.pad(tensor, (0, pad_w, 0, pad_h), mode="constant", value=0.0)
+    else:
+        padded = F.pad(tensor, (0, pad_w, 0, pad_h), mode=mode)
+    return padded, (height, width)
+
+
 def _is_unet_lora_parameter_name(name):
+    if "event_branch." in name:
+        return False
     return any(marker in name for marker in ("lora_A.", "lora_B.", "lora_down", "lora_up"))
 
 
 def _event_lora_config_from_args(args):
+    variant = getattr(args, "event_lora_variant", "film_affine")
+    source = next((getattr(args, key, None) for key in (
+        "osediff_path", "event_lora_checkpoint", "resume_from_checkpoint",
+        "init_from_event_checkpoint",
+    ) if getattr(args, key, None) not in (None, "latest")), None)
+
+    if is_elora_v2_variant(variant):
+        raw_targets = getattr(args, "event_lora_targets", "auto")
+        targets = parse_elora_v2_targets(raw_targets, allow_auto=True)
+        if targets == "auto":
+            if source:
+                try:
+                    checkpoint = torch.load(source, map_location="cpu", weights_only=False)
+                except TypeError:
+                    checkpoint = torch.load(source, map_location="cpu")
+                targets = _checkpoint_event_lora_config(checkpoint).targets
+            else:
+                targets = ELORA_V2_DEFAULT_TARGETS
+        return ELoRAV2Config(
+            variant="elora_v2",
+            targets=targets,
+            strides=parse_elora_strides(getattr(args, "elora_strides", ("s8", "s16"))),
+            rank=int(getattr(args, "elora_rank", 16)),
+            alpha=float(getattr(args, "elora_alpha", 4.0)),
+            mod_channels=int(getattr(args, "mod_channels", 32)),
+            mod_num_heads=int(getattr(args, "mod_num_heads", 4)),
+            mod_window_size=int(getattr(args, "mod_window_size", 8)),
+            use_dwconv_pe=bool(getattr(args, "elora_use_dwconv_pe", True)),
+            event_channels=int(getattr(args, "event_channels", 10)),
+            activity_tau=float(getattr(args, "elora_activity_tau", 1.0)),
+        )
+
     targets = parse_event_lora_targets(getattr(args, "event_lora_targets", "auto"), allow_auto=True)
     if targets == "auto":
-        source = next((getattr(args, key, None) for key in (
-            "osediff_path", "event_lora_checkpoint", "resume_from_checkpoint",
-            "init_from_event_checkpoint",
-        ) if getattr(args, key, None) not in (None, "latest")), None)
         if source:
             try:
                 checkpoint = torch.load(source, map_location="cpu", weights_only=False)
@@ -111,7 +182,7 @@ def _event_lora_config_from_args(args):
         else:
             targets = ("v",)
     return EventLoRAConfig(
-        variant=getattr(args, "event_lora_variant", "film_affine"),
+        variant=variant,
         targets=targets,
         rank=args.lora_rank,
         alpha=float(args.lora_rank),
@@ -134,8 +205,13 @@ def _checkpoint_event_lora_config(checkpoint):
     metadata = checkpoint.get("event_lora_metadata") or {}
     if "targets" in metadata and "targets" in config and tuple(metadata["targets"]) != tuple(config["targets"]):
         raise ValueError("Checkpoint Event-LoRA target metadata contradicts its config.")
-    config.setdefault("targets", metadata.get("targets", ("v",)))
     legacy_variant = checkpoint.get("event_lora_variant")
+    resolved_variant = config.get("variant") or legacy_variant or "film_affine"
+    if is_elora_v2_variant(resolved_variant):
+        config["variant"] = "elora_v2"
+        config.setdefault("targets", metadata.get("targets", ELORA_V2_DEFAULT_TARGETS))
+        return ELoRAV2Config(**config)
+    config.setdefault("targets", metadata.get("targets", ("v",)))
     config.setdefault("variant", normalize_event_lora_variant(legacy_variant or "film_affine"))
     rank = int(checkpoint.get("rank_unet", config.get("rank", 4)))
     config.setdefault("rank", rank)
@@ -154,6 +230,31 @@ def _event_checkpoint_state(checkpoint):
 
 
 def _validate_checkpoint_target_evidence(checkpoint, config, state):
+    if is_elora_v2_config(config):
+        actual = set()
+        for key in state:
+            if not key.endswith(".event_branch.lora_down_ev.weight"):
+                continue
+            path = key[:-len(".event_branch.lora_down_ev.weight")]
+            actual.update(
+                target for target, suffix in ELORA_V2_TARGET_SUFFIXES.items()
+                if path.endswith(suffix) and (path == suffix or path[-len(suffix) - 1] == ".")
+            )
+        declared = set(config.targets)
+        if actual != declared:
+            raise ValueError(
+                f"Checkpoint ELoRA v2 targets contradict weights: declared={sorted(declared)}, present={sorted(actual)}"
+            )
+        replaced = checkpoint.get("event_film_replaced_names") or []
+        for path in replaced:
+            target = next(
+                (t for t, suffix in ELORA_V2_TARGET_SUFFIXES.items()
+                 if path.endswith(suffix) and (path == suffix or path[-len(suffix) - 1] == ".")),
+                None,
+            )
+            if target not in declared:
+                raise ValueError(f"Checkpoint replaced_names contradict ELoRA v2 targets: {path}")
+        return
     suffixes = {"q": "attn1.to_q", "k": "attn1.to_k",
                 "v": "attn1.to_v", "out": "attn1.to_out.0"}
     actual = set()
@@ -192,6 +293,24 @@ def _validate_layer_scaling(unet, checkpoint):
 def _assert_event_checkpoint_keys(unet, state, replaced_names, new_targets=()):
     """Event A/B and existing modulation heads must never be silently skipped."""
     expected = unet.state_dict()
+    if any(isinstance(module, DecoupledEventLoRAWrapper) for _, module in iter_event_lora_modules(unet)):
+        prefixes = tuple(name + "." for name in replaced_names)
+        new_names = {name for name, module in iter_event_lora_modules(unet) if module.projection in new_targets}
+        critical = [
+            key for key in expected
+            if key.startswith(prefixes)
+            and ".event_branch." in key
+            and not any(key.startswith(name + ".") for name in new_names)
+        ]
+        missing = [key for key in critical if key not in state]
+        mismatched = [key for key in critical if key in state and expected[key].shape != state[key].shape]
+        unexpected = [key for key in state if ".event_branch." in key and key not in expected]
+        if missing or mismatched or unexpected:
+            raise RuntimeError(
+                "ELoRA v2 checkpoint is structurally incomplete: "
+                f"missing={missing[:12]}, shape_mismatch={mismatched[:12]}, unexpected={unexpected[:12]}"
+            )
+        return
     prefixes = tuple(name + "." for name in replaced_names)
     new_names = {name for name, module in iter_event_lora_modules(unet) if module.projection in new_targets}
     critical = [key for key in expected if key.startswith(prefixes) and (
@@ -268,19 +387,39 @@ def resolve_decoder_refinement_args(args, checkpoint_path):
 
 
 def _validate_event_lora_config(runtime_config, checkpoint_config, context):
-    structural_keys = (
-        "variant",
-        "targets",
-        "rank",
-        "alpha",
-        "mod_channels",
-        "modulation_scale",
-        "cbam_reduction",
-        "cbam_spatial_kernel",
-        "output_gate_channels",
-        "mod_num_heads",
-        "mod_window_size",
-    )
+    if is_elora_v2_config(runtime_config) or is_elora_v2_config(checkpoint_config):
+        if not (is_elora_v2_config(runtime_config) and is_elora_v2_config(checkpoint_config)):
+            raise ValueError(
+                f"{context} Event-LoRA variant mismatch: "
+                f"runtime={runtime_config.variant}, checkpoint={checkpoint_config.variant}"
+            )
+        structural_keys = (
+            "variant",
+            "targets",
+            "strides",
+            "rank",
+            "alpha",
+            "mod_channels",
+            "mod_num_heads",
+            "mod_window_size",
+            "use_dwconv_pe",
+            "event_channels",
+            "activity_tau",
+        )
+    else:
+        structural_keys = (
+            "variant",
+            "targets",
+            "rank",
+            "alpha",
+            "mod_channels",
+            "modulation_scale",
+            "cbam_reduction",
+            "cbam_spatial_kernel",
+            "output_gate_channels",
+            "mod_num_heads",
+            "mod_window_size",
+        )
     mismatch = {
         key: (getattr(runtime_config, key), getattr(checkpoint_config, key))
         for key in structural_keys
@@ -385,11 +524,28 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
 
         self.vae, self.lora_vae_modules_encoder = initialize_vae(args)
         self.unet, self.lora_unet_modules_encoder, self.lora_unet_modules_decoder, self.lora_unet_others = initialize_unet(args)
-        self.event_encoder = EventEncoder(
-            in_channels=getattr(args, "event_channels", 5),
-            base_channels=getattr(args, "event_base_channels", 32),
-        )
         self.event_lora_config = _event_lora_config_from_args(args)
+        if is_elora_v2_config(self.event_lora_config):
+            self.event_encoder = ZeroPreservingEventEncoder(
+                in_channels=self.event_lora_config.event_channels,
+                base_channels=getattr(args, "event_base_channels", 32),
+                strides=self.event_lora_config.strides,
+                activity_tau=self.event_lora_config.activity_tau,
+            )
+        else:
+            self.event_encoder = EventEncoder(
+                in_channels=getattr(args, "event_channels", 5),
+                base_channels=getattr(args, "event_base_channels", 32),
+            )
+        self.vae_encode_mode = str(
+            getattr(
+                args,
+                "vae_encode_mode",
+                "mode" if is_elora_v2_config(self.event_lora_config) else "sample",
+            )
+        ).strip().lower()
+        if self.vae_encode_mode not in {"sample", "mode"}:
+            raise ValueError(f"Unsupported vae_encode_mode={self.vae_encode_mode!r}; use sample or mode.")
         self.decoder_refinement_enabled = bool(
             getattr(args, "decoder_refinement_enabled", False)
         )
@@ -625,6 +781,33 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
     def install_event_lora(self):
         if self.event_film_installed:
             return 0, self.event_film_replaced_names
+        if is_elora_v2_config(self.event_lora_config):
+            num_replaced, names = install_elora_v2(
+                self.unet,
+                config=self.event_lora_config,
+                event_channels_by_stride=self.event_encoder.out_channels_by_stride,
+            )
+            self.event_film_installed = True
+            self.event_film_replaced_names = names
+            self.event_film_replaced_by_target = {
+                target: [
+                    name for name in names
+                    if name.endswith(suffix) and (name == suffix or name[-len(suffix) - 1] == ".")
+                ]
+                for target, suffix in ELORA_V2_TARGET_SUFFIXES.items()
+                if target in self.event_lora_config.targets
+            }
+            counts = {target: len(paths) for target, paths in self.event_film_replaced_by_target.items()}
+            print(
+                f"[Event-LoRA:elora_v2] targets={','.join(self.event_lora_config.targets) or 'none'}; "
+                f"strides={','.join(self.event_lora_config.strides)}; "
+                f"rank={self.event_lora_config.rank}; scaling={self.event_lora_config.scaling:.4f}; "
+                f"wrapped={counts}; layout=per_module_decoupled_v2."
+            )
+            for name in names[:20]:
+                print(f"[ELoRA-v2]   {name}")
+            return num_replaced, names
+
         num_replaced, names = replace_self_attn_projections_with_event_lora(
             self.unet,
             config=self.event_lora_config,
@@ -678,8 +861,9 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
 
     def set_train_stage(self, stage):
         if stage in {2, 3, "2", "3"}:
+            default_active = UNET_LORA_PARTS if is_elora_v2_config(self.event_lora_config) else LIGHT_CONTRIBUTOR_PARTS
             active_parts, trainable_parts = validate_unet_lora_training_parts(
-                getattr(self.args, "unet_lora_active_parts", LIGHT_CONTRIBUTOR_PARTS),
+                getattr(self.args, "unet_lora_active_parts", default_active),
                 getattr(self.args, "unet_lora_trainable_parts", ()),
             )
             self.activate_lora_adapters(active_parts)
@@ -725,6 +909,15 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
                   f"parameter_groups={self.trainable_parameter_summary()}")
 
     def trainable_parameter_summary(self):
+        if is_elora_v2_config(self.event_lora_config):
+            event_up, event_core = get_elora_v2_param_groups(self.unet, self.event_encoder)
+            ordinary = self.get_lora_params()
+            return {
+                "ordinary_ab": sum(p.numel() for p in ordinary),
+                "elora_v2_up": sum(p.numel() for p in event_up),
+                "elora_v2_core": sum(p.numel() for p in event_core),
+                "event_encoder": sum(p.numel() for p in self.event_encoder.parameters() if p.requires_grad),
+            }
         event_ab = {id(param) for _, module in iter_event_lora_modules(self.unet)
                     for param in (*module.lora_down.parameters(), *module.lora_up.parameters())}
         summary = {"ordinary_ab": 0, "event_ab": 0, "event_heads": 0,
@@ -742,6 +935,10 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
         summary["event_encoder"] = sum(param.numel() for param in self.event_encoder.parameters()
                                        if param.requires_grad)
         return summary
+
+    def get_elora_v2_param_groups(self):
+        """返回 LoRA+ 非对称学习率参数组：(event_up, event_core)。"""
+        return get_elora_v2_param_groups(self.unet, self.event_encoder)
 
     def get_lora_params(self):
         params = []
@@ -781,7 +978,9 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
 
     def prepare_denoising_context(self, c_t, events, batch):
         """各执行一次 VAE/text/event encode，固定重复推理的全部公共输入。"""
-        encoded_control = self.vae.encode(c_t).latent_dist.sample() * self.vae.config.scaling_factor
+        latent_dist = self.vae.encode(c_t).latent_dist
+        raw_latent = latent_dist.mode() if getattr(self, "vae_encode_mode", "sample") == "mode" else latent_dist.sample()
+        encoded_control = raw_latent * self.vae.config.scaling_factor
         prompt_embeds = self.encode_prompt(batch["prompt"])
         neg_prompt_embeds = self.encode_prompt(batch["neg_prompt"])
         event_feats = self.event_encoder(events) if self.event_lora_config.targets else {}
@@ -1017,11 +1216,14 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
             "state_dict_event_encoder": self.event_encoder.state_dict(),
             "event_lora_config": self.event_lora_config.to_dict(),
             "event_lora_metadata": {
-                "version": 2,
+                "version": 3 if is_elora_v2_config(self.event_lora_config) else 2,
                 "targets": tuple(self.event_lora_config.targets),
-                "shared_heads": ("per_projection_per_scale" if self.event_lora_config.variant in {
-                    "residual_cross_attn", "residual_cross_attn_bax"
-                } else "per_module"),
+                "shared_heads": (
+                    "per_module_decoupled_v2" if is_elora_v2_config(self.event_lora_config)
+                    else ("per_projection_per_scale" if self.event_lora_config.variant in {
+                        "residual_cross_attn", "residual_cross_attn_bax"
+                    } else "per_module")
+                ),
                 "replaced_by_target": getattr(self, "event_film_replaced_by_target", {}),
                 "layers": {
                     name: {"projection": module.projection, "rank": module.rank,
@@ -1030,6 +1232,7 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
                 },
             },
             "event_lora_variant": self.event_lora_config.variant,
+            "vae_encode_mode": getattr(self, "vae_encode_mode", "sample"),
             "event_film_replaced_names": self.event_film_replaced_names,
             "train_unet_lora_active_parts": tuple(getattr(self, "active_unet_lora_parts", ())),
             "train_unet_lora_trainable_parts": tuple(getattr(self, "trainable_unet_lora_parts", ())),
@@ -1314,11 +1517,18 @@ class OSEDiffEventFiLMReg(torch.nn.Module):
         if self.event_lora_config is None:
             raise RuntimeError("Generator EventLoRAConfig has not been shared.")
         event_encoder = self.get_shared_event_encoder()
-        num_replaced, names = replace_self_attn_projections_with_event_lora(
-            self.unet_update,
-            config=self.event_lora_config,
-            event_channels_by_size=event_encoder.out_channels_by_size,
-        )
+        if is_elora_v2_config(self.event_lora_config):
+            num_replaced, names = install_elora_v2(
+                self.unet_update,
+                config=self.event_lora_config,
+                event_channels_by_stride=event_encoder.out_channels_by_stride,
+            )
+        else:
+            num_replaced, names = replace_self_attn_projections_with_event_lora(
+                self.unet_update,
+                config=self.event_lora_config,
+                event_channels_by_size=event_encoder.out_channels_by_size,
+            )
         self.event_film_installed = True
         self.event_film_replaced_names = names
         print(
@@ -1370,29 +1580,41 @@ class OSEDiffEventFiLMReg(torch.nn.Module):
         if strict_config:
             self._validate_resume_policy(checkpoint)
         checkpoint_config_dict = checkpoint.get("regularizer_event_lora_config")
-        if (migrate_targets and checkpoint_config_dict and self.event_lora_config is not None
-                and EventLoRAConfig(**checkpoint_config_dict).variant != self.event_lora_config.variant):
+        ckpt_cfg = None
+        if checkpoint_config_dict is not None:
+            ckpt_cfg = (
+                ELoRAV2Config(**checkpoint_config_dict)
+                if is_elora_v2_variant(checkpoint_config_dict.get("variant"))
+                else EventLoRAConfig(**checkpoint_config_dict)
+            )
+        if (migrate_targets and ckpt_cfg is not None and self.event_lora_config is not None
+                and ckpt_cfg.variant != self.event_lora_config.variant):
             raise ValueError("Regularizer Event-LoRA variant cannot change during target migration.")
-        source_targets = EventLoRAConfig(**checkpoint_config_dict).targets if checkpoint_config_dict else ("v",)
+        source_targets = ckpt_cfg.targets if ckpt_cfg is not None else ("v",)
         regularizer_metadata = checkpoint.get("regularizer_event_lora_metadata") or {}
         if regularizer_metadata and tuple(regularizer_metadata.get("targets", ())) != tuple(source_targets):
             raise ValueError("Regularizer checkpoint targets contradict its config.")
         if regularizer_metadata and self.event_lora_config is not None:
-            layout = ("per_projection_per_scale" if self.event_lora_config.variant in {
-                "residual_cross_attn", "residual_cross_attn_bax"
-            } else "per_module")
+            layout = (
+                "per_module_decoupled_v2" if is_elora_v2_config(self.event_lora_config)
+                else ("per_projection_per_scale" if self.event_lora_config.variant in {
+                    "residual_cross_attn", "residual_cross_attn_bax"
+                } else "per_module")
+            )
             if regularizer_metadata.get("shared_heads") != layout:
                 raise ValueError("Regularizer Event-LoRA shared-head layout mismatch.")
-        if (strict_config or not migrate_targets) and self.event_lora_config is not None and any(".lora_down." in key for key in state) and source_targets != self.event_lora_config.targets:
+        if (strict_config or not migrate_targets) and self.event_lora_config is not None and any(
+            ".lora_down." in key or ".event_branch." in key for key in state
+        ) and source_targets != self.event_lora_config.targets:
             raise ValueError(f"Regularizer Event-LoRA targets mismatch: {source_targets} -> {self.event_lora_config.targets}")
         if (
             strict_config
-            and checkpoint_config_dict is not None
+            and ckpt_cfg is not None
             and self.event_lora_config is not None
         ):
             _validate_event_lora_config(
                 self.event_lora_config,
-                EventLoRAConfig(**checkpoint_config_dict),
+                ckpt_cfg,
                 context="Regularizer",
             )
         state = remap_legacy_event_film_state_dict(state)
@@ -1452,11 +1674,14 @@ class OSEDiffEventFiLMReg(torch.nn.Module):
             "regularizer_event_lora_config": self.event_lora_config.to_dict(),
             "regularizer_event_lora_metadata": (
                 {
-                    "version": 2,
+                    "version": 3 if is_elora_v2_config(self.event_lora_config) else 2,
                     "targets": tuple(self.event_lora_config.targets),
-                    "shared_heads": ("per_projection_per_scale" if self.event_lora_config.variant in {
-                        "residual_cross_attn", "residual_cross_attn_bax"
-                    } else "per_module"),
+                    "shared_heads": (
+                        "per_module_decoupled_v2" if is_elora_v2_config(self.event_lora_config)
+                        else ("per_projection_per_scale" if self.event_lora_config.variant in {
+                            "residual_cross_attn", "residual_cross_attn_bax"
+                        } else "per_module")
+                    ),
                     "replaced_names": tuple(self.event_film_replaced_names),
                     "layers": {
                         name: {"rank": module.rank, "scaling": module.scaling}
@@ -1480,7 +1705,7 @@ class OSEDiffEventFiLMReg(torch.nn.Module):
         # 事件特征只在当前 regularizer UNet forward 期间注入，避免跨 batch 残留。
         with torch.no_grad():
             event_feats = self.get_shared_event_encoder()(events)
-        event_feats = {key: value.detach() for key, value in event_feats.items()}
+        event_feats = _detach_event_feats(event_feats)
         set_event_feats_for_all_event_lora(self.unet_update, event_feats)
         try:
             result = self.unet_update(
@@ -1562,10 +1787,14 @@ class OSEDiffEventFiLMTest(torch.nn.Module):
                 getattr(args, "resume_ignore_mismatch", False)
             ),
         )
-        # Stage2/3 测试入口显式提供默认空选择；其他使用此 wrapper 的
-        # Stage4/5 入口继续沿用完整普通 LoRA adapter 组合。
+        # Stage2/3 测试入口显式提供默认选择；ELoRA v2 默认保持全部普通 UNet LoRA 激活。
+        default_parts = (
+            UNET_LORA_PARTS
+            if is_elora_v2_config(self.gen.event_lora_config)
+            else LIGHT_CONTRIBUTOR_PARTS
+        )
         self.gen.activate_lora_adapters(
-            getattr(args, "unet_lora_parts", LIGHT_CONTRIBUTOR_PARTS)
+            getattr(args, "unet_lora_parts", default_parts)
         )
         self.gen.eval()
         self.weight_dtype = torch.float16 if getattr(args, "mixed_precision", "fp16") == "fp16" else torch.float32
@@ -1592,18 +1821,32 @@ class OSEDiffEventFiLMTest(torch.nn.Module):
             "prompt": [prompt],
             "neg_prompt": [getattr(self.args, "neg_prompt", "")],
         }
+        orig_h, orig_w = int(lq.shape[-2]), int(lq.shape[-1])
+        pad_multiple = 64 if is_elora_v2_config(self.gen.event_lora_config) else 1
+        if pad_multiple > 1 and (orig_h % pad_multiple != 0 or orig_w % pad_multiple != 0):
+            lq_in, _ = pad_to_multiple(lq, multiple=pad_multiple, mode="reflect")
+            # 事件边缘必须零填充，绝不能反射复制假事件。
+            events_in, _ = pad_to_multiple(events, multiple=pad_multiple, mode="constant")
+            ev_ref_in = (
+                pad_to_multiple(events_refinement, multiple=pad_multiple, mode="constant")[0]
+                if events_refinement is not None else None
+            )
+        else:
+            lq_in, events_in, ev_ref_in = lq, events, events_refinement
         out, _, _, _ = self.gen(
-            lq.to(self.device, dtype=self.weight_dtype),
-            events.to(self.device, dtype=self.weight_dtype),
+            lq_in.to(self.device, dtype=self.weight_dtype),
+            events_in.to(self.device, dtype=self.weight_dtype),
             self.timesteps,
             batch=batch,
             events_refinement=(
-                events_refinement.to(self.device, dtype=self.weight_dtype)
-                if events_refinement is not None else None
+                ev_ref_in.to(self.device, dtype=self.weight_dtype)
+                if ev_ref_in is not None else None
             ),
             decoder_fusion_enabled=decoder_fusion_enabled,
             refinement_fusion_mode=refinement_fusion_mode,
         )
+        if out.shape[-2:] != (orig_h, orig_w):
+            out = out[:, :, :orig_h, :orig_w]
         return out
 
     def debug_stats(self):

@@ -16,14 +16,27 @@ from diffusers.utils.import_utils import is_xformers_available
 from tqdm.auto import tqdm
 
 from dataloaders.sde_event_film_dataset import SDEEventFilmDataset
+from dataloaders.rgb_degradation import RGBDegradationConfig, apply_event_guided_rgb_degradation
+from dataloaders.scene_split_utils import add_scene_split_arguments
+from models.elora_v2 import ELORA_V2_DEFAULT_TARGETS, parse_elora_v2_targets
+from models.event_encoder_v2 import parse_elora_strides
 from models.event_lora_utils import collect_event_lora_regularization, clear_event_feats_for_all_event_lora
 from models.event_film_lora import parse_event_lora_targets
+from models.event_losses import (
+    active_normalized_event_loss,
+    make_shuffled_or_noise_events,
+    shuffled_gate_rejection_loss,
+)
 from models.training_finite_checks import require_finite
 from models.training_amp import MultiOptimizerAMP
 from models.event_lora_utils import iter_event_lora_modules
 from osediff_event_film import (
+    LIGHT_CONTRIBUTOR_PARTS,
     OSEDiffEventFiLMGen,
     OSEDiffEventFiLMReg,
+    UNET_LORA_PARTS,
+    is_elora_v2_config,
+    is_elora_v2_variant,
     parse_unet_lora_parts,
     validate_unet_lora_training_parts,
 )
@@ -155,12 +168,21 @@ def parse_args():
     parser = argparse.ArgumentParser()
     from dataloaders.sdsd_preprocessing import add_sdsd_arguments
     add_sdsd_arguments(parser)
+    add_scene_split_arguments(parser)
     parser.add_argument("--stage", type=int, choices=[2, 3], default=2)
-    parser.add_argument("--event_lora_targets", type=lambda value: parse_event_lora_targets(value, allow_auto=True), default="auto",
-                        help="self-attention Event-LoRA projections: auto, none, all, or q,k,v,out subset; auto inherits Event checkpoint or uses v.")
     parser.add_argument(
-        "--unet_lora_active_parts", type=parse_unet_lora_parts, default=("up_blocks.3", "conv_out"),
-        help="训练前向中激活的普通 UNet LoRA 分组：none、LightContributor 或 down,mid,up,up_blocks.3,conv_out 的子集；默认 LightContributor（up_blocks.3+conv_out）。",
+        "--event_lora_targets",
+        type=str,
+        default="auto",
+        help=(
+            "Event-LoRA 注入目标：legacy 支持 auto/none/all/q,k,v,out；"
+            "elora_v2 支持 auto/none/proj(proj_in,proj_out)/attn_compare(q,v,out)/all 或 proj_in,proj_out,q,k,v,out 子集。"
+        ),
+    )
+    parser.add_argument(
+        "--unet_lora_active_parts", type=str, default=None,
+        help="训练前向中激活的普通 UNet LoRA 分组：none、LightContributor 或 down,mid,up,up_blocks.3,conv_out；"
+             "未指定时 elora_v2 默认 down,mid,up（全激活），旧变体默认 LightContributor。",
     )
     parser.add_argument(
         "--unet_lora_trainable_parts", type=parse_unet_lora_parts, default=(),
@@ -180,7 +202,14 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--image_size", type=int, default=256)
     parser.add_argument("--event_bins", type=int, default=5)
-    parser.add_argument("--event_channels", type=int, default=5)
+    parser.add_argument(
+        "--event_representation",
+        type=str,
+        default="auto",
+        choices=["auto", "signed5", "polarity10"],
+        help="事件输入表示：auto 时 elora_v2 选 polarity10，旧变体选 signed5。",
+    )
+    parser.add_argument("--event_channels", type=int, default=None)
     parser.add_argument(
         "--clora_event_active_bins", type=int, default=5,
         help="cLoRA 输入使用的前置有效 event bin 数；1 将全部事件聚集到 bin 0，通道数仍为 5。",
@@ -208,7 +237,21 @@ def parse_args():
             "cbam_output_gate",
             "residual_cross_attn",
             "residual_cross_attn_bax",
+            "elora_v2",
+            "decoupled_zero_attn",
         ],
+    )
+    parser.add_argument("--elora_rank", type=int, default=16, help="ELoRA v2 独立事件低秩维度（默认 16）。")
+    parser.add_argument("--elora_alpha", type=float, default=4.0, help="ELoRA v2 rsLoRA 缩放分子：scaling = alpha / sqrt(rank)。")
+    parser.add_argument("--elora_strides", type=parse_elora_strides, default=("s8", "s16"),
+                        help="ELoRA v2 注入下采样倍率子集，例如 8,16 或 8,16,32（默认 8,16）。")
+    parser.add_argument("--elora_activity_tau", type=float, default=1.0, help="ELoRA v2 物理活跃度包络饱和系数 tau。")
+    parser.add_argument(
+        "--vae_encode_mode",
+        type=str,
+        default="auto",
+        choices=["auto", "sample", "mode"],
+        help="VAE 编码潜变量模式：auto 时 elora_v2 用确定性 mode，旧变体沿用 sample。",
     )
     parser.add_argument(
         "--event_lora_cbam_reduction",
@@ -242,6 +285,10 @@ def parse_args():
     parser.add_argument("--pin_memory", action="store_true")
 
     parser.add_argument("--learning_rate_event", type=float, default=1e-4)
+    parser.add_argument("--learning_rate_event_up", type=float, default=3e-4,
+                        help="ELoRA v2 LoRA+ 非对称学习率：零初始化升维矩阵 lora_up_ev 的学习率。")
+    parser.add_argument("--elora_weight_decay", type=float, default=1e-4,
+                        help="ELoRA v2 event_core 参数的 weight decay（lora_up_ev 固定 0）。")
     parser.add_argument("--learning_rate_lora", type=float, default=1e-5)
     parser.add_argument("--learning_rate_reg", type=float, default=5e-5)
     parser.add_argument("--lr_scheduler", type=str, default="constant")
@@ -258,9 +305,29 @@ def parse_args():
     parser.add_argument("--lambda_l2", type=float, default=1.0)
     parser.add_argument("--lambda_lpips", type=float, default=1.0)
     parser.add_argument("--lambda_edge", type=float, default=0.05)
-    parser.add_argument("--lambda_smooth", type=float, default=0.001)
+    parser.add_argument("--lambda_ev_focus", type=float, default=0.5,
+                        help="ELoRA v2 事件活跃区归一化结构与重建损失权重。")
+    parser.add_argument("--ev_focus_tau", type=float, default=1.0,
+                        help="活跃区聚焦掩码固定饱和阈值 tau。")
+    parser.add_argument("--ev_focus_dilate", type=int, default=3,
+                        help="活跃区聚焦掩码膨胀核大小。")
+    parser.add_argument("--lambda_smooth", type=float, default=None,
+                        help="旧版 TV 平滑正则权重；未指定时 elora_v2 默认 0，旧变体默认 0.001。")
     parser.add_argument("--lambda_mod", type=float, default=0.0,
                         help="Optional modulation regularization weight; 0 disables mod loss.")
+    parser.add_argument("--disable_rgb_degradation", action="store_true",
+                        help="显式关闭 ELoRA v2 的事件区定向 RGB 退化增广。")
+    parser.add_argument("--rgb_deg_prob_start", type=float, default=0.7)
+    parser.add_argument("--rgb_deg_prob_end", type=float, default=0.3)
+    parser.add_argument("--shuffled_event_prob", type=float, default=None,
+                        help="错位/噪声事件拒止概率；未指定时 elora_v2 默认 0.15，旧变体默认 0。")
+    parser.add_argument("--lambda_shuffled_gate", type=float, default=0.05,
+                        help="错位事件样本上的门控 L1 拒止损失权重。")
+    parser.add_argument("--val_every", type=int, default=0,
+                        help="可选训练期场景隔离验证间隔步数（0 关闭）；需配合 --scene_split 使用。")
+    parser.add_argument("--val_scene_subset", type=str, default="validation",
+                        choices=["validation", "calibration"])
+    parser.add_argument("--val_max_samples", type=int, default=24)
     parser.add_argument("--lambda_vsd", type=float, default=0.0)
     parser.add_argument("--lambda_vsd_lora", type=float, default=0.0)
     parser.add_argument("--cfg_vsd", type=float, default=7.5)
@@ -285,7 +352,29 @@ def parse_args():
     parser.add_argument("--logging_dir", type=str, default="logs")
     parser.add_argument("--allow_tf32", action="store_true")
     parser.add_argument("--enable_xformers_memory_efficient_attention", action="store_true")
-    return parser.parse_args()
+    args = parser.parse_args()
+
+    is_v2 = is_elora_v2_variant(args.event_lora_variant)
+    if is_v2:
+        args.event_lora_variant = "elora_v2"
+        args.event_lora_targets = parse_elora_v2_targets(args.event_lora_targets, allow_auto=True)
+    else:
+        args.event_lora_targets = parse_event_lora_targets(args.event_lora_targets, allow_auto=True)
+    if args.unet_lora_active_parts is None:
+        args.unet_lora_active_parts = UNET_LORA_PARTS if is_v2 else LIGHT_CONTRIBUTOR_PARTS
+    else:
+        args.unet_lora_active_parts = parse_unet_lora_parts(args.unet_lora_active_parts)
+    if args.event_representation == "auto":
+        args.event_representation = "polarity10" if is_v2 else "signed5"
+    if args.event_channels is None:
+        args.event_channels = 2 * args.event_bins if args.event_representation == "polarity10" else args.event_bins
+    if args.vae_encode_mode == "auto":
+        args.vae_encode_mode = "mode" if is_v2 else "sample"
+    if args.lambda_smooth is None:
+        args.lambda_smooth = 0.0 if is_v2 else 0.001
+    if args.shuffled_event_prob is None:
+        args.shuffled_event_prob = 0.15 if is_v2 else 0.0
+    return args
 
 
 def main(args):
@@ -369,7 +458,9 @@ def main(args):
             from osediff_event_film import _checkpoint_event_lora_config
             args.event_lora_targets = _checkpoint_event_lora_config(source_checkpoint).targets
         else:
-            args.event_lora_targets = ("v",)
+            args.event_lora_targets = (
+                ELORA_V2_DEFAULT_TARGETS if is_elora_v2_variant(args.event_lora_variant) else ("v",)
+            )
     logging.info("Event-LoRA targets: %s", ",".join(args.event_lora_targets) or "none")
 
     model_gen = OSEDiffEventFiLMGen(args)
@@ -429,13 +520,36 @@ def main(args):
         model_reg.unet_fix.enable_gradient_checkpointing()
         model_reg.unet_update.enable_gradient_checkpointing()
 
-    event_params = model_gen.get_event_params()
-    lora_params = model_gen.get_lora_params()
+    is_v2 = is_elora_v2_config(model_gen.event_lora_config)
     param_groups = []
-    if event_params:
-        param_groups.append({"params": event_params, "lr": args.learning_rate_event})
-    if lora_params:
-        param_groups.append({"params": lora_params, "lr": args.learning_rate_lora})
+    if is_v2:
+        event_up_params, event_core_params = model_gen.get_elora_v2_param_groups()
+        lora_params = model_gen.get_lora_params()
+        if event_up_params:
+            param_groups.append({
+                "params": event_up_params,
+                "lr": args.learning_rate_event_up,
+                "weight_decay": 0.0,
+            })
+        if event_core_params:
+            param_groups.append({
+                "params": event_core_params,
+                "lr": args.learning_rate_event,
+                "weight_decay": args.elora_weight_decay,
+            })
+        if lora_params:
+            param_groups.append({
+                "params": lora_params,
+                "lr": args.learning_rate_lora,
+                "weight_decay": args.adam_weight_decay,
+            })
+    else:
+        event_params = model_gen.get_event_params()
+        lora_params = model_gen.get_lora_params()
+        if event_params:
+            param_groups.append({"params": event_params, "lr": args.learning_rate_event})
+        if lora_params:
+            param_groups.append({"params": lora_params, "lr": args.learning_rate_lora})
     if not param_groups:
         raise RuntimeError("No trainable generator parameters found.")
 
@@ -523,6 +637,89 @@ def main(args):
             logging.info(f"{k}: {v}")
         logging.info("=" * 60)
 
+    rgb_deg_cfg = RGBDegradationConfig(
+        enabled=is_v2 and not args.disable_rgb_degradation,
+        prob_start=args.rgb_deg_prob_start,
+        prob_end=args.rgb_deg_prob_end,
+    )
+    val_dataset = None
+    if args.val_every > 0 and args.scene_split and accelerator.is_main_process:
+        val_args = argparse.Namespace(**vars(args))
+        val_args.scene_subset = args.val_scene_subset
+        val_dataset = SDEEventFilmDataset(split="test", args=val_args, root_dir=args.train_data_root)
+        logging.info(
+            "[Val] Enabled scene-disjoint validation (%s): %d frames, eval cap=%d every %d steps.",
+            args.val_scene_subset, len(val_dataset), args.val_max_samples, args.val_every,
+        )
+
+    def _run_quick_validation(step_num):
+        if val_dataset is None or not accelerator.is_main_process:
+            return {}
+        unwrapped = accelerator.unwrap_model(model_gen)
+        was_unet_train = unwrapped.unet.training
+        was_enc_train = unwrapped.event_encoder.training
+        unwrapped.unet.eval()
+        unwrapped.event_encoder.eval()
+        device = next(unwrapped.unet.parameters()).device
+        dtype = next(unwrapped.unet.parameters()).dtype
+        val_t = sample_shared_timestep(args.generator_train_timestep, device)
+        count = min(len(val_dataset), max(int(args.val_max_samples), 1))
+        stride_idx = max(1, len(val_dataset) // count)
+        indices = list(range(0, len(val_dataset), stride_idx))[:count]
+        psnr_sums = {"correct": 0.0, "zero": 0.0, "shuffled": 0.0}
+        active_diff_sum, inactive_diff_sum = 0.0, 0.0
+        with torch.no_grad():
+            for i in indices:
+                sample = val_dataset[i]
+                donor = val_dataset[(i + max(1, len(val_dataset) // 2)) % len(val_dataset)]
+                x_v = sample["conditioning_pixel_values"].unsqueeze(0).to(device=device, dtype=dtype)
+                gt_v = sample["output_pixel_values"].unsqueeze(0).to(device=device, dtype=torch.float32)
+                ev_c = sample["events"].unsqueeze(0).to(device=device, dtype=dtype)
+                ev_z = torch.zeros_like(ev_c)
+                ev_s = donor["events"].unsqueeze(0).to(device=device, dtype=dtype)
+                if ev_s.shape[-2:] != ev_c.shape[-2:]:
+                    ev_s = F.interpolate(ev_s, size=ev_c.shape[-2:], mode="nearest")
+                val_batch = {"prompt": [args.fixed_prompt], "neg_prompt": [args.neg_prompt]}
+                preds = {}
+                for mode_name, ev_in in (("correct", ev_c), ("zero", ev_z), ("shuffled", ev_s)):
+                    pred_v, _, _, _ = unwrapped(x_v, ev_in, val_t, batch=val_batch)
+                    pred_01 = (pred_v.float().clamp(-1, 1) + 1.0) * 0.5
+                    gt_01 = (gt_v.clamp(-1, 1) + 1.0) * 0.5
+                    mse = F.mse_loss(pred_01, gt_01).clamp_min(1e-10)
+                    psnr_sums[mode_name] += float((-10.0 * torch.log10(mse)).item())
+                    preds[mode_name] = pred_01
+                diff_255 = (preds["correct"] - preds["zero"]).abs().mean(dim=1, keepdim=True) * 255.0
+                act_mask = (ev_c.float().abs().sum(dim=1, keepdim=True) > 0)
+                if act_mask.any():
+                    active_diff_sum += float(diff_255[act_mask].mean().item())
+                if (~act_mask).any():
+                    inactive_diff_sum += float(diff_255[~act_mask].mean().item())
+        if was_unet_train:
+            unwrapped.unet.train()
+        if was_enc_train:
+            unwrapped.event_encoder.train()
+        n = float(max(len(indices), 1))
+        val_metrics = {
+            "val/psnr_correct": psnr_sums["correct"] / n,
+            "val/psnr_zero": psnr_sums["zero"] / n,
+            "val/psnr_shuffled": psnr_sums["shuffled"] / n,
+            "val/psnr_gain_vs_zero": (psnr_sums["correct"] - psnr_sums["zero"]) / n,
+            "val/active_diff_255": active_diff_sum / n,
+            "val/inactive_diff_255": inactive_diff_sum / n,
+        }
+        logging.info(
+            "[Val step=%d] PSNR correct=%.3f zero=%.3f shuffled=%.3f (gain=%+.3f dB) | "
+            "diff255 active=%.3f inactive=%.3f",
+            step_num,
+            val_metrics["val/psnr_correct"],
+            val_metrics["val/psnr_zero"],
+            val_metrics["val/psnr_shuffled"],
+            val_metrics["val/psnr_gain_vs_zero"],
+            val_metrics["val/active_diff_255"],
+            val_metrics["val/inactive_diff_255"],
+        )
+        return val_metrics
+
     progress_bar = tqdm(
         range(args.max_train_steps),
         initial=global_step,
@@ -547,24 +744,65 @@ def main(args):
                 batch["neg_prompt"] = [args.neg_prompt] * bsz
                 shared_timestep = sample_shared_timestep(args.generator_train_timestep, x_src.device)
 
+                if is_v2 and args.shuffled_event_prob > 0:
+                    events_in, shuffled_mask = make_shuffled_or_noise_events(events, args.shuffled_event_prob)
+                else:
+                    events_in = events
+                    shuffled_mask = torch.zeros(bsz, device=x_src.device, dtype=torch.bool)
+
+                if rgb_deg_cfg.enabled:
+                    x_src_in, deg_applied = apply_event_guided_rgb_degradation(
+                        x_src,
+                        events,
+                        rgb_deg_cfg,
+                        step=global_step,
+                        max_steps=args.max_train_steps,
+                        skip_mask=shuffled_mask,
+                    )
+                else:
+                    x_src_in = x_src
+                    deg_applied = torch.zeros(bsz, device=x_src.device, dtype=torch.bool)
+
                 x_pred, latents_pred, prompt_embeds, neg_prompt_embeds = model_gen(
-                    x_src, events, shared_timestep, batch=batch
+                    x_src_in, events_in, shared_timestep, batch=batch
                 )
                 loss_l2 = F.mse_loss(x_pred.float(), x_tgt.float(), reduction="mean") * args.lambda_l2
                 loss_lpips = net_lpips(x_pred.float(), x_tgt.float()).mean() * args.lambda_lpips
-                loss_edge = event_edge_loss(x_pred.float(), x_tgt.float(), events.float()) * args.lambda_edge
-                if args.lambda_smooth != 0 or args.lambda_mod != 0:
-                    smooth_reg, mod_reg = collect_event_lora_regularization(
-                        accelerator.unwrap_model(model_gen).unet,
-                        device=x_src.device,
-                        compute_smooth=args.lambda_smooth != 0,
-                        compute_mod=args.lambda_mod != 0,
-                    )
-                else:
+                if is_v2:
+                    # 仅对未错位样本计算事件活跃区归一化重建+梯度损失。
+                    clean_mask = ~shuffled_mask
+                    if clean_mask.any() and args.lambda_ev_focus != 0:
+                        loss_edge = active_normalized_event_loss(
+                            x_pred[clean_mask],
+                            x_tgt[clean_mask],
+                            events[clean_mask],
+                            tau=args.ev_focus_tau,
+                            dilate_kernel=args.ev_focus_dilate,
+                        ) * args.lambda_ev_focus
+                    else:
+                        loss_edge = x_pred.new_zeros((), dtype=torch.float32)
+                    if args.lambda_shuffled_gate != 0 and shuffled_mask.any():
+                        loss_shuffled_gate = shuffled_gate_rejection_loss(
+                            accelerator.unwrap_model(model_gen).unet, shuffled_mask
+                        ) * args.lambda_shuffled_gate
+                    else:
+                        loss_shuffled_gate = x_pred.new_zeros((), dtype=torch.float32)
                     smooth_reg = mod_reg = x_pred.new_zeros((), dtype=torch.float32)
+                else:
+                    loss_edge = event_edge_loss(x_pred.float(), x_tgt.float(), events.float()) * args.lambda_edge
+                    loss_shuffled_gate = x_pred.new_zeros((), dtype=torch.float32)
+                    if args.lambda_smooth != 0 or args.lambda_mod != 0:
+                        smooth_reg, mod_reg = collect_event_lora_regularization(
+                            accelerator.unwrap_model(model_gen).unet,
+                            device=x_src.device,
+                            compute_smooth=args.lambda_smooth != 0,
+                            compute_mod=args.lambda_mod != 0,
+                        )
+                    else:
+                        smooth_reg = mod_reg = x_pred.new_zeros((), dtype=torch.float32)
                 loss_smooth = smooth_reg * args.lambda_smooth
                 loss_mod = mod_reg * args.lambda_mod
-                loss = loss_l2 + loss_lpips + loss_edge + loss_smooth + loss_mod
+                loss = loss_l2 + loss_lpips + loss_edge + loss_shuffled_gate + loss_smooth + loss_mod
 
                 reg_runner = model_reg.module if hasattr(model_reg, "module") else model_reg
                 if args.lambda_vsd > 0:
@@ -574,7 +812,7 @@ def main(args):
                         neg_prompt_embeds=neg_prompt_embeds,
                         timesteps=shared_timestep,
                         cfg_vsd=args.cfg_vsd,
-                        events=events,
+                        events=events_in,
                     ) * args.lambda_vsd
                     loss = loss + loss_kl
                 else:
@@ -585,7 +823,7 @@ def main(args):
                         latents=latents_pred,
                         prompt_embeds=prompt_embeds,
                         timesteps=shared_timestep,
-                        events=events,
+                        events=events_in,
                     ) * args.lambda_vsd_lora
                 else:
                     loss_d = torch.zeros((), device=x_src.device)
@@ -593,6 +831,7 @@ def main(args):
                 require_finite(accelerator, [
                     ("prediction", x_pred), ("latent", latents_pred), ("total", loss),
                     ("l2", loss_l2), ("lpips", loss_lpips), ("edge", loss_edge),
+                    ("shuffled_gate", loss_shuffled_gate),
                     ("smooth", loss_smooth), ("mod", loss_mod), ("vsd", loss_kl),
                     ("regularizer_diff", loss_d),
                 ], phase="forward", step=global_step + 1, batch=batch)
@@ -627,10 +866,13 @@ def main(args):
                         "loss/l2": loss_l2.detach().item(),
                         "loss/lpips": loss_lpips.detach().item(),
                         "loss/edge": loss_edge.detach().item(),
+                        "loss/shuffled_gate": loss_shuffled_gate.detach().item(),
                         "loss/smooth": loss_smooth.detach().item(),
                         "loss/mod": loss_mod.detach().item(),
                         "loss/vsd": loss_kl.detach().item(),
                         "loss/regularizer_diff": loss_d.detach().item(),
+                        "train/rgb_deg_prob": rgb_deg_cfg.prob_at_step(global_step, args.max_train_steps),
+                        "train/rgb_deg_applied_frac": float(deg_applied.float().mean().item()),
                     }
                     logs.update(amp_logs)
                     logs.update({f"event_lora/{k}": v for k, v in debug_stats.items()})
@@ -641,7 +883,11 @@ def main(args):
                         "cbam_output_gate": 2,
                         "residual_cross_attn": 3,
                         "residual_cross_attn_bax": 4,
+                        "elora_v2": 5,
+                        "decoupled_zero_attn": 5,
                     }[args.event_lora_variant]
+                    if args.val_every > 0 and global_step % args.val_every == 0:
+                        logs.update(_run_quick_validation(global_step))
                     progress_bar.set_postfix({
                         "loss": f"{logs['loss/total']:.4f}",
                         "eta": format_duration(eta_seconds),

@@ -139,9 +139,11 @@ def _polarity_counts(events, geometry, config=None, t_ref=None):
     rot90_k = geometry.get("rot90_k", 0)
     if rot90_k:
         voxel = torch.rot90(voxel, rot90_k, dims=(-2, -1))
-    size = geometry["image_size"]
-    if (h, w) != (size, size):
-        voxel = F.interpolate(voxel[None], (size, size), mode="nearest")[0]
+    size = geometry.get("image_size")
+    if size is not None:
+        target_hw = (int(size[0]), int(size[1])) if isinstance(size, (tuple, list)) else (int(size), int(size))
+        if (voxel.shape[-2], voxel.shape[-1]) != target_hw:
+            voxel = F.interpolate(voxel[None], target_hw, mode="nearest")[0]
     return voxel
 
 
