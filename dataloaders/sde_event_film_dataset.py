@@ -130,7 +130,7 @@ class SDEEventFilmDataset(Dataset):
         low_t = transforms.ToTensor()(low_img)
         normal_t = transforms.ToTensor()(normal_img)
 
-        # 所有几何增强共享同一个 crop/flip 参数，保证 RGB、GT、event 对齐。
+        # 裁剪、翻转和直角旋转共享同一组参数，保证 RGB、GT、各事件视图对齐。
         processed = self._aligned_preprocess(
             low_t=low_t,
             normal_t=normal_t,
@@ -358,7 +358,10 @@ class SDEEventFilmDataset(Dataset):
                 height, width = new_h, new_w
             top = random.randint(0, height - crop_h)
             left = random.randint(0, width - crop_w)
-            do_flip = random.random() > 0.5
+            # 五选一且各占 20%：0/90/180/270 度或水平翻转，二者不叠加。
+            augmentation = random.randrange(5)
+            do_flip = augmentation == 4
+            rot90_k = augmentation if augmentation < 4 else 0
         else:
             # SDSD 按 EvLight 直接中心裁 image_size；SDE 保持原中心方形再缩放。
             crop_size = self.image_size if self.is_sdsd else min(height, width)
@@ -368,6 +371,7 @@ class SDEEventFilmDataset(Dataset):
             left = (width - crop_size) // 2
             crop_h = crop_w = crop_size
             do_flip = False
+            rot90_k = 0
 
         low_crop = low_t[:, top:top + crop_h, left:left + crop_w]
         normal_crop = normal_t[:, top:top + crop_h, left:left + crop_w]
@@ -378,15 +382,21 @@ class SDEEventFilmDataset(Dataset):
             normal_crop = torch.flip(normal_crop, dims=[2])
             event_crop = torch.flip(event_crop, dims=[2])
 
+        if rot90_k:
+            low_crop = torch.rot90(low_crop, rot90_k, dims=(-2, -1))
+            normal_crop = torch.rot90(normal_crop, rot90_k, dims=(-2, -1))
+            event_crop = torch.rot90(event_crop, rot90_k, dims=(-2, -1))
+
         if crop_h != self.image_size or crop_w != self.image_size:
             low_crop = F.interpolate(low_crop.unsqueeze(0), size=(self.image_size, self.image_size), mode="bilinear", align_corners=False)[0]
             normal_crop = F.interpolate(normal_crop.unsqueeze(0), size=(self.image_size, self.image_size), mode="bilinear", align_corners=False)[0]
             event_crop = F.interpolate(event_crop.unsqueeze(0), size=(self.image_size, self.image_size), mode="nearest")[0]
         result = (low_crop, normal_crop, event_crop)
         if return_geometry:
-            # 仅描述已经抽取的几何操作；新增视图不再抽取随机 crop/flip。
+            # 记录已抽取的几何参数，供 idea9 双极性/结构视图复用，禁止重新抽样。
             result += (dict(scale=scale, top=top, left=left, crop_h=crop_h,
-                            crop_w=crop_w, flip=do_flip, image_size=self.image_size),)
+                            crop_w=crop_w, flip=do_flip, rot90_k=rot90_k,
+                            image_size=self.image_size),)
             if getattr(self, "event_denoise_ms", 0):
                 result[3].update(event_denoise_ms=self.event_denoise_ms,
                                  event_denoise_time_unit=self.event_denoise_time_unit)

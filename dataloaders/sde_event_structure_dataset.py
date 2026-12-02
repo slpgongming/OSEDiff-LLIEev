@@ -135,6 +135,10 @@ def _polarity_counts(events, geometry, config=None, t_ref=None):
     voxel.index_put_((channels.cpu(), y[valid].long().cpu(), x[valid].long().cpu()), torch.ones(int(valid.sum())), accumulate=True)
     if geometry["flip"]:
         voxel = voxel.flip(-1)
+    # 与 RGB/cLoRA 相同：先水平翻转，再逆时针旋转；旧几何记录默认不旋转。
+    rot90_k = geometry.get("rot90_k", 0)
+    if rot90_k:
+        voxel = torch.rot90(voxel, rot90_k, dims=(-2, -1))
     size = geometry["image_size"]
     if (h, w) != (size, size):
         voxel = F.interpolate(voxel[None], (size, size), mode="nearest")[0]

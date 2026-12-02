@@ -65,7 +65,8 @@ class SDSDPreprocessingTest(unittest.TestCase):
         dataset=self.dataset('train')
         rgb=torch.zeros(3,260,346);rgb[:,1,5]=1
         event=torch.tensor([[1,5,1,1]],dtype=torch.int64)
-        with patch('random.randint', side_effect=[1,5]),patch('random.random',return_value=1):
+        with patch('random.randint', side_effect=[1,5]),patch('random.random',return_value=1), \
+                patch('random.randrange', return_value=4):
             low,gt,voxel=dataset._aligned_preprocess(rgb,rgb,event,346,260)
         self.assertEqual(low[:,0,255].tolist(),[1,1,1])
         self.assertTrue(torch.equal(low,gt))

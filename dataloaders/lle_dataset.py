@@ -21,7 +21,7 @@ class LowLightDataset(torch.utils.data.Dataset):
     Both subdirectories must contain the same number of images with matching filenames.
     Images are sorted by filename to ensure pairing.
 
-    During training: random crop (image_size x image_size) + random horizontal flip.
+    During training: random crop, then one of 0/90/180/270 degree rotation or horizontal flip (20% each).
     During validation/test: center crop to the smaller of (width, height), then resize
     to image_size x image_size.
     """
@@ -96,7 +96,7 @@ class LowLightDataset(torch.utils.data.Dataset):
         normal_img = Image.open(self.normal_list[idx]).convert('RGB')
 
         if self.split == 'train':
-            # Apply identical random crop + flip to both images to keep alignment
+            # 裁剪、翻转和直角旋转均在低光图与 GT 之间共享参数。
             low_img, normal_img = self._train_augment(low_img, normal_img)
         elif self.split == 'test':
             # Center crop to the minimum dimension to keep aspect ratio, then resize
@@ -124,16 +124,11 @@ class LowLightDataset(torch.utils.data.Dataset):
     def _train_augment(self, low_img, normal_img):
         """
         Apply identical geometric augmentation to both low and normal images.
-        Uses RandomCrop + RandomHorizontalFlip with a shared random seed per call.
+        Shares sampled crop, horizontal flip and quarter-turn rotation parameters.
         """
         # Convert to tensors for aligned transforms
         low_t = transforms.ToTensor()(low_img)
         normal_t = transforms.ToTensor()(normal_img)
-
-        # Random horizontal flip (share flip state)
-        if torch.rand(1).item() > 0.5:
-            low_t = torch.flip(low_t, dims=[2])
-            normal_t = torch.flip(normal_t, dims=[2])
 
         # Random crop (crop same region from both)
         w, h = low_img.size
@@ -155,5 +150,14 @@ class LowLightDataset(torch.utils.data.Dataset):
 
         low_t = low_t[:, top:top + crop_size, left:left + crop_size]
         normal_t = normal_t[:, top:top + crop_size, left:left + crop_size]
+
+        # 方形裁剪后五选一，各占 20%；翻转和旋转互斥，低光图与 GT 共享操作。
+        augmentation = torch.randint(0, 5, (1,)).item()
+        if augmentation == 4:
+            low_t = torch.flip(low_t, dims=[2])
+            normal_t = torch.flip(normal_t, dims=[2])
+        elif augmentation:
+            low_t = torch.rot90(low_t, augmentation, dims=(-2, -1))
+            normal_t = torch.rot90(normal_t, augmentation, dims=(-2, -1))
 
         return transforms.ToPILImage()(low_t), transforms.ToPILImage()(normal_t)
