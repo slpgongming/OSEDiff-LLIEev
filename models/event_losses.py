@@ -3,7 +3,7 @@
 import torch
 import torch.nn.functional as F
 
-from models.elora_v2_utils import collect_elora_v2_gates
+from models.elora_v2_utils import collect_elora_v2_deltas, collect_elora_v2_gates
 
 
 def build_event_focus_mask(events, tau=1.0, dilate_kernel=3):
@@ -66,29 +66,74 @@ def active_normalized_event_loss(pred, gt, events, *, tau=1.0, dilate_kernel=3, 
     return total / float(valid_samples)
 
 
-def shuffled_gate_rejection_loss(unet, shuffled_mask):
+def low_freq_luma_loss(pred, gt, *, pool_kernel=16):
     """
-    错位/噪声事件门控拒止损失：
-    对 batch 中标记为 shuffled_mask[b] == True 的样本，惩罚所有 ELoRA v2 层的门控值，
-    促使零锚点令牌与内容门控学会抑制空间错位事件与随机暗电流噪点。
+    像素空间低频颜色/亮度锚定损失：
+    通过局部均值池化 L1 + 全局均值 L1 直接惩罚亮度/色偏漂移，
+    解决 [-1, 1] MSE 对 10/255 亮度漂移惩罚过弱（仅 0.006）导致全局压暗的问题。
+    """
+    pred_f = pred.float()
+    gt_f = gt.float()
+    k = min(int(pool_kernel), int(pred_f.shape[-2]), int(pred_f.shape[-1]))
+    stride = max(k // 2, 1)
+    local_loss = F.l1_loss(
+        F.avg_pool2d(pred_f, kernel_size=k, stride=stride),
+        F.avg_pool2d(gt_f, kernel_size=k, stride=stride),
+    )
+    global_loss = F.l1_loss(pred_f.mean(dim=(-2, -1)), gt_f.mean(dim=(-2, -1)))
+    return local_loss + global_loss
+
+
+def quiet_region_anchor_loss(pred, gt, events, *, deadzone=0.5, pool_kernel=9):
+    """
+    无密集事件静态区像素锚定损失：
+    在局部事件密度 <= deadzone 的静态/纯底噪区域，直接施加 L1 约束使输出贴近目标，
+    抑制解码器残差向无事件静态背景的溢出。
+    """
+    pred_f = pred.float()
+    gt_f = gt.float()
+    raw = events.detach().float().abs().sum(dim=1, keepdim=True)
+    if raw.shape[-2:] != pred_f.shape[-2:]:
+        raw = F.adaptive_avg_pool2d(raw, output_size=pred_f.shape[-2:])
+    k = int(pool_kernel)
+    density = F.avg_pool2d(raw, kernel_size=k, stride=1, padding=k // 2)
+    quiet_mask = (density <= float(deadzone)).float()
+    denom = quiet_mask.sum()
+    if denom.item() <= 1e-6:
+        return pred_f.sum() * 0.0
+    pix_err = (pred_f - gt_f).abs().mean(dim=1, keepdim=True)
+    return (quiet_mask * pix_err).sum() / denom.clamp_min(1e-6)
+
+
+def shuffled_gate_rejection_loss(unet, shuffled_mask, *, delta_weight=2.0, gate_weight=0.5):
+    """
+    错位/噪声事件残差+门控双拒止损失：
+    对 batch 中标记为 shuffled_mask[b] == True 的样本，同时惩罚 ELoRA v2 最终残差 delta 的平方均值
+    与门控幅值，防止仅压低 gate 时被 lora_up_ev 放大权重绕过，迫使错位事件直接回退到 RGB 基线。
     """
     if shuffled_mask is None or not bool(shuffled_mask.any().item()):
         ref_device = next(unet.parameters()).device
         return torch.zeros((), device=ref_device, dtype=torch.float32)
 
     gates = collect_elora_v2_gates(unet)
-    if not gates:
+    deltas = collect_elora_v2_deltas(unet)
+    if not gates and not deltas:
         return torch.zeros((), device=shuffled_mask.device, dtype=torch.float32)
 
-    mask = shuffled_mask.to(device=gates[0].device, dtype=torch.bool)
+    ref_tensor = deltas[0] if deltas else gates[0]
+    mask = shuffled_mask.to(device=ref_tensor.device, dtype=torch.bool)
     losses = []
-    for gate in gates:
-        selected = gate[mask].float()
-        if selected.numel() > 0:
-            losses.append(selected.abs().mean())
+    if gate_weight > 0 and gates:
+        gate_terms = [g[mask].float().abs().mean() for g in gates if g[mask].numel() > 0]
+        if gate_terms:
+            losses.append(float(gate_weight) * torch.stack(gate_terms).mean())
+    if delta_weight > 0 and deltas:
+        delta_terms = [d[mask].float().pow(2).mean() for d in deltas if d[mask].numel() > 0]
+        if delta_terms:
+            losses.append(float(delta_weight) * torch.stack(delta_terms).mean())
     if not losses:
         return torch.zeros((), device=mask.device, dtype=torch.float32)
-    return torch.stack(losses).mean()
+    return sum(losses)
 
 
 def make_shuffled_or_noise_events(events, prob, *, generator=None):

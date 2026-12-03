@@ -192,7 +192,7 @@ class ELoRAV2Tests(unittest.TestCase):
             with self.subTest(targets=targets):
                 unet = MockSD21UNet(dim=16).eval()
                 enc = ZeroPreservingEventEncoder(in_channels=10, base_channels=16, strides=("s8", "s16")).eval()
-                cfg = ELoRAV2Config(targets=targets, strides=("s8", "s16"), rank=8, alpha=4.0, mod_channels=16, mod_num_heads=4, mod_window_size=4)
+                cfg = ELoRAV2Config(targets=targets, strides=("s8", "s16"), rank=8, alpha=4.0, mod_channels=16, mod_num_heads=4, mod_window_size=4, block_scope="all")
                 latent = torch.randn(1, 4, 8, 10)  # 非方形 64x80 对应 latent 8x10
                 rgb_baseline = unet(latent).detach()
 
@@ -213,9 +213,9 @@ class ELoRAV2Tests(unittest.TestCase):
                     clear_event_feats_for_all_event_lora(unet)
                 torch.testing.assert_close(zero_out, rgb_baseline, rtol=0.0, atol=1e-6)
 
-                # 输入非零事件时，输出应与 RGB 基线产生显著差异。
+                # 输入非零空间变化事件时，输出应与 RGB 基线产生显著差异。
                 real_ev = torch.zeros(1, 10, 64, 80)
-                real_ev[:, :, 8:24, 8:24] = 2.0
+                real_ev[:, :, 8:40, 8:48] = torch.rand(1, 10, 32, 40) * 3.0
                 real_feats = enc(real_ev)
                 set_event_feats_for_all_event_lora(unet, real_feats)
                 try:
@@ -231,9 +231,9 @@ class ELoRAV2Tests(unittest.TestCase):
         wrapper = DecoupledEventLoRAWrapper(base, cfg, event_channels=64, stride_key="s8", projection="proj_in")
         nn.init.normal_(wrapper.event_branch.lora_up_ev.weight, std=0.5)
 
-        # 仅左上 16x16（latent 2x2）有事件，右下区域远离事件。
+        # 仅左上 16x16（latent 2x2）有强空间变化事件，右下区域远离事件。
         ev = torch.zeros(1, 10, 128, 128)
-        ev[:, :, :16, :16] = 3.0
+        ev[:, :, :16, :16] = torch.rand(1, 10, 16, 16) * 4.0 + 1.0
         ev_ctx = enc(ev)
         x = torch.randn(1, 16 * 16, 16)
         wrapper.set_spatial_hw((16, 16))
@@ -402,6 +402,70 @@ class ELoRAV2Tests(unittest.TestCase):
         out_zero_ev = unet1(latent)
         clear_event_feats_for_all_event_lora(unet1)
         torch.testing.assert_close(out_mod_off, out_zero_ev, rtol=0.0, atol=1e-6)
+
+
+        # 验证 v2.1 新特性：暗电流死区过滤 + 活跃区零均值残差 + legacy remap 不误改 event_branch 键。
+        from models.event_lora_utils import remap_legacy_event_film_state_dict
+
+        enc_dz = ZeroPreservingEventEncoder(
+            in_channels=10, base_channels=16, strides=("s8",), activity_tau=0.5, activity_deadzone=0.5
+        )
+        # 弱暗电流底噪（平均密度 0.1 < deadzone=0.5）应被严格过滤为 0。
+        weak_noise = torch.full((1, 10, 64, 64), 0.01)
+        weak_out = enc_dz(weak_noise)
+        self.assertEqual(weak_out["activity"]["s8"].abs().max().item(), 0.0)
+        self.assertEqual(weak_out["features"]["s8"].abs().max().item(), 0.0)
+
+        # 活跃区零均值约束验证：非零 delta 的通道内空间均值应严格为 0。
+        cfg_zm = ELoRAV2Config(
+            targets=("proj_in",), strides=("s8",), rank=8, alpha=4.0,
+            mod_channels=16, mod_num_heads=4, mod_window_size=4,
+            activity_tau=0.5, activity_deadzone=0.5, zero_mean_delta=True,
+        )
+        wrapper_zm = DecoupledEventLoRAWrapper(
+            MockPEFTLinear(16, "default_encoder"), cfg_zm, event_channels=64, stride_key="s8", projection="proj_in"
+        )
+        nn.init.normal_(wrapper_zm.event_branch.lora_up_ev.weight, std=0.5)
+        strong_ev = torch.zeros(1, 10, 64, 64)
+        strong_ev[:, :, :32, :32] = torch.rand(1, 10, 32, 32) * 3.0 + 0.5
+        wrapper_zm.set_spatial_hw((8, 8))
+        wrapper_zm.set_event_feats(enc_dz(strong_ev))
+        x_in = torch.randn(1, 64, 16)
+        _ = wrapper_zm(x_in)
+        self.assertIsNotNone(wrapper_zm.last_delta)
+        self.assertGreater(wrapper_zm.last_delta.abs().max().item(), 1e-3)
+        self.assertLess(wrapper_zm.last_delta.mean(dim=1).abs().max().item(), 1e-5)
+
+        # remap_legacy_event_film_state_dict 绝不能把 .event_branch.cross_attn.z_proj 误改成 .modulator.z_proj。
+        v2_keys = {
+            "down_blocks.0.attentions.0.proj_in.event_branch.cross_attn.z_proj.weight": torch.zeros(1),
+            "down_blocks.0.attentions.0.proj_in.event_branch.cross_attn.event_proj.weight": torch.zeros(1),
+        }
+        remapped = remap_legacy_event_film_state_dict(v2_keys)
+        self.assertEqual(set(remapped.keys()), set(v2_keys.keys()))
+
+        # 验证 v2.2 新特性：decoder-only scope 仅包裹 up_blocks，以及低频亮度/静态区锚定损失可反传。
+        from models.event_losses import low_freq_luma_loss, quiet_region_anchor_loss
+
+        unet_dec = MockSD21UNet(dim=16)
+        enc_dec = ZeroPreservingEventEncoder(in_channels=10, base_channels=16, strides=("s8", "s16"))
+        cfg_dec = ELoRAV2Config(
+            targets=("proj_in", "proj_out"), strides=("s8", "s16"),
+            rank=8, alpha=4.0, mod_channels=16, mod_num_heads=4, mod_window_size=4,
+            block_scope="decoder",
+        )
+        cnt_dec, names_dec = install_elora_v2(unet_dec, cfg_dec, enc_dec.out_channels_by_stride)
+        self.assertEqual(cnt_dec, 4)  # 仅 up_blocks.2 和 up_blocks.3 各 2 层
+        self.assertTrue(all(n.startswith("up_blocks.") for n in names_dec))
+
+        pred_t = torch.randn(2, 3, 64, 64, requires_grad=True)
+        gt_t = torch.randn(2, 3, 64, 64)
+        ev_t = torch.zeros(2, 10, 64, 64)
+        ev_t[:, :, :16, :16] = 2.0
+        l_total = low_freq_luma_loss(pred_t, gt_t) + quiet_region_anchor_loss(pred_t, gt_t, ev_t, deadzone=0.5)
+        l_total.backward()
+        self.assertIsNotNone(pred_t.grad)
+        self.assertGreater(pred_t.grad.abs().sum().item(), 0.0)
 
 
 if __name__ == "__main__":

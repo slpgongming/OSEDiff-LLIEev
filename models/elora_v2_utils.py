@@ -109,6 +109,7 @@ def install_elora_v2(unet, config, event_channels_by_stride):
     """
     targets = tuple(config.targets)
     allowed_strides = set(config.strides)
+    block_scope = str(getattr(config, "block_scope", "all")).strip().lower()
     existing = list(iter_elora_v2_modules(unet))
     if existing:
         existing_targets = {m.projection for _, m in existing}
@@ -130,6 +131,10 @@ def install_elora_v2(unet, config, event_channels_by_stride):
             continue
         target = _match_target(name, targets)
         if target is None:
+            continue
+        if block_scope == "decoder" and not name.startswith("up_blocks."):
+            continue
+        if block_scope == "encoder" and not name.startswith("down_blocks."):
             continue
         stride_key = infer_stride_key_from_module_name(name)
         if stride_key not in allowed_strides:
@@ -218,3 +223,12 @@ def collect_elora_v2_gates(unet):
         if wrapper.last_gate is not None:
             gates.append(wrapper.last_gate)
     return gates
+
+
+def collect_elora_v2_deltas(unet):
+    """收集最近一次 forward 中可反传的事件残差张量，用于直接约束错位事件输出归零。"""
+    deltas = []
+    for _, wrapper in iter_elora_v2_modules(unet):
+        if wrapper.last_delta is not None:
+            deltas.append(wrapper.last_delta)
+    return deltas

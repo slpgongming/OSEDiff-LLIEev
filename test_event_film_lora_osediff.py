@@ -413,7 +413,15 @@ def parse_args():
     parser.add_argument("--elora_rank", type=int, default=16)
     parser.add_argument("--elora_alpha", type=float, default=4.0)
     parser.add_argument("--elora_strides", type=parse_elora_strides, default=("s8", "s16"))
-    parser.add_argument("--elora_activity_tau", type=float, default=1.0)
+    parser.add_argument("--elora_activity_tau", type=float, default=0.5)
+    parser.add_argument("--elora_activity_deadzone", type=float, default=0.5)
+    parser.add_argument("--disable_elora_zero_mean_delta", action="store_true")
+    parser.add_argument(
+        "--elora_block_scope",
+        type=str,
+        default="decoder",
+        choices=["all", "decoder", "encoder"],
+    )
     parser.add_argument("--vae_encode_mode", type=str, default="auto", choices=["auto", "sample", "mode"])
     parser.add_argument("--event_lora_cbam_reduction", type=int, default=8)
     parser.add_argument(
@@ -428,7 +436,7 @@ def parse_args():
     parser.add_argument("--mod_num_heads", type=int, default=4)
     parser.add_argument("--mod_window_size", type=int, default=8)
     parser.add_argument("--lora_rank", type=int, default=4)
-    parser.add_argument("--mixed_precision", type=str, default="fp16", choices=["fp16", "fp32"])
+    parser.add_argument("--mixed_precision", type=str, default="fp16", choices=["fp16", "bf16", "fp32"])
     parser.add_argument("--ablation_modes", type=str, default="correct,zero")
     parser.add_argument(
         "--calculate_fid",

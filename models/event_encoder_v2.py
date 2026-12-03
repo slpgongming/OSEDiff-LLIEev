@@ -41,7 +41,7 @@ def parse_elora_strides(value):
 class PixelRMSNorm(nn.Module):
     """逐像素通道 RMSNorm（无 shift 偏置）：严格满足 RMSNorm(0) == 0。"""
 
-    def __init__(self, channels, eps=1e-6):
+    def __init__(self, channels, eps=1e-2):
         super().__init__()
         self.channels = int(channels)
         self.eps = float(eps)
@@ -58,7 +58,7 @@ class PixelRMSNorm(nn.Module):
 class ZeroPreservingConvBlock(nn.Module):
     """无偏置残差卷积块：所有层均满足 f(0) == 0。"""
 
-    def __init__(self, in_channels, out_channels, stride=1, eps=1e-6):
+    def __init__(self, in_channels, out_channels, stride=1, eps=1e-2):
         super().__init__()
         self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=False)
         self.norm1 = PixelRMSNorm(out_channels, eps=eps)
@@ -91,14 +91,24 @@ class ZeroPreservingEventEncoder(nn.Module):
         }
     """
 
-    def __init__(self, in_channels=10, base_channels=32, strides=("s8", "s16"), activity_tau=1.0):
+    def __init__(
+        self,
+        in_channels=10,
+        base_channels=32,
+        strides=("s8", "s16"),
+        activity_tau=0.5,
+        activity_deadzone=0.5,
+    ):
         super().__init__()
         self.in_channels = int(in_channels)
         self.base_channels = int(base_channels)
         self.strides = parse_elora_strides(strides)
         self.activity_tau = float(activity_tau)
+        self.activity_deadzone = float(activity_deadzone)
         if self.activity_tau <= 0:
             raise ValueError(f"activity_tau must be positive, got {activity_tau}.")
+        if self.activity_deadzone < 0:
+            raise ValueError(f"activity_deadzone must be non-negative, got {activity_deadzone}.")
 
         max_stride = max(int(s[1:]) for s in self.strides)
         self.stem = ZeroPreservingConvBlock(self.in_channels, self.base_channels, stride=2)
@@ -113,8 +123,10 @@ class ZeroPreservingEventEncoder(nn.Module):
         self.out_channels_by_size = dict(self.out_channels_by_stride)
 
     def _compute_activity(self, raw_activity, target_hw):
-        # MaxPool 保留 1 像素窄边缘信号强度，且无事件块严格为 0.0。
-        pooled = F.adaptive_max_pool2d(raw_activity, output_size=target_hw)
+        # 局部平均密度 + 暗电流死区阈值：过滤 SDE 全图稀疏暗电流底噪，仅保留真实密集边缘块。
+        pooled = F.adaptive_avg_pool2d(raw_activity, output_size=target_hw)
+        if self.activity_deadzone > 0.0:
+            pooled = F.relu(pooled - self.activity_deadzone)
         return 1.0 - torch.exp(-pooled / self.activity_tau)
 
     def forward(self, events):
@@ -134,6 +146,8 @@ class ZeroPreservingEventEncoder(nn.Module):
         activity = {}
         for stride_key in self.strides:
             feat = all_feats[stride_key]
-            features[stride_key] = feat
-            activity[stride_key] = self._compute_activity(raw_activity, feat.shape[-2:])
+            act = self._compute_activity(raw_activity, feat.shape[-2:])
+            # 乘以密度包络：暗电流死区严格归零，强边缘保留连续幅值梯度。
+            features[stride_key] = feat * act.to(dtype=feat.dtype)
+            activity[stride_key] = act
         return {"features": features, "activity": activity}

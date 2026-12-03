@@ -25,7 +25,7 @@ OUTPUT_DIR="${OUTPUT_DIR:-experience/elora_v2_pilot_${RUN_TAG}}"
 accelerate launch \
   --multi_gpu \
   --num_processes "${NUM_GPUS}" \
-  --mixed_precision fp16 \
+  --mixed_precision bf16 \
   train_event_film_lora_osediff.py \
   --stage 2 \
   --event_lora_variant elora_v2 \
@@ -33,6 +33,9 @@ accelerate launch \
   --elora_strides "${STRIDES}" \
   --elora_rank 16 \
   --elora_alpha 4.0 \
+  --elora_activity_tau 0.5 \
+  --elora_activity_deadzone 0.5 \
+  --elora_block_scope decoder \
   --mod_channels 32 \
   --mod_num_heads 4 \
   --mod_window_size 8 \
@@ -64,7 +67,9 @@ accelerate launch \
   --lambda_l2 1.0 \
   --lambda_lpips 1.0 \
   --lambda_ev_focus 0.5 \
-  --lambda_shuffled_gate 0.05 \
+  --lambda_shuffled_gate 0.5 \
+  --lambda_luma 2.5 \
+  --lambda_quiet 1.0 \
   --shuffled_event_prob 0.15 \
   --rgb_deg_prob_start 0.7 \
   --rgb_deg_prob_end 0.3 \
@@ -72,6 +77,6 @@ accelerate launch \
   --lambda_mod 0.0 \
   --lambda_vsd 0.0 \
   --lambda_vsd_lora 0.0 \
-  --mixed_precision fp16 \
+  --mixed_precision bf16 \
   --report_to "${REPORT_TO}" \
   --swanlab_run_name "elora_v2_pilot_${RUN_TAG}"

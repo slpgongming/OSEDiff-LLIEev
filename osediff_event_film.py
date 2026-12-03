@@ -168,7 +168,10 @@ def _event_lora_config_from_args(args):
             mod_window_size=int(getattr(args, "mod_window_size", 8)),
             use_dwconv_pe=bool(getattr(args, "elora_use_dwconv_pe", True)),
             event_channels=int(getattr(args, "event_channels", 10)),
-            activity_tau=float(getattr(args, "elora_activity_tau", 1.0)),
+            activity_tau=float(getattr(args, "elora_activity_tau", 0.5)),
+            activity_deadzone=float(getattr(args, "elora_activity_deadzone", 0.5)),
+            zero_mean_delta=not bool(getattr(args, "disable_elora_zero_mean_delta", False)),
+            block_scope=str(getattr(args, "elora_block_scope", "decoder")),
         )
 
     targets = parse_event_lora_targets(getattr(args, "event_lora_targets", "auto"), allow_auto=True)
@@ -210,6 +213,10 @@ def _checkpoint_event_lora_config(checkpoint):
     if is_elora_v2_variant(resolved_variant):
         config["variant"] = "elora_v2"
         config.setdefault("targets", metadata.get("targets", ELORA_V2_DEFAULT_TARGETS))
+        # 兼容 v2.0 / v2.1 旧 checkpoint（无新字段时沿用旧语义）。
+        config.setdefault("activity_deadzone", 0.0)
+        config.setdefault("zero_mean_delta", False)
+        config.setdefault("block_scope", "all")
         return ELoRAV2Config(**config)
     config.setdefault("targets", metadata.get("targets", ("v",)))
     config.setdefault("variant", normalize_event_lora_variant(legacy_variant or "film_affine"))
@@ -405,6 +412,9 @@ def _validate_event_lora_config(runtime_config, checkpoint_config, context):
             "use_dwconv_pe",
             "event_channels",
             "activity_tau",
+            "activity_deadzone",
+            "zero_mean_delta",
+            "block_scope",
         )
     else:
         structural_keys = (
@@ -531,6 +541,7 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
                 base_channels=getattr(args, "event_base_channels", 32),
                 strides=self.event_lora_config.strides,
                 activity_tau=self.event_lora_config.activity_tau,
+                activity_deadzone=self.event_lora_config.activity_deadzone,
             )
         else:
             self.event_encoder = EventEncoder(
@@ -1375,8 +1386,9 @@ class OSEDiffEventFiLMGen(torch.nn.Module):
                     self.event_lora_config, checkpoint_config, context="Generator"
                 )
             else:
+                cfg_cls = ELoRAV2Config if is_elora_v2_config(self.event_lora_config) else EventLoRAConfig
                 _validate_event_lora_config(
-                    EventLoRAConfig(**{**self.event_lora_config.to_dict(), "targets": checkpoint_config.targets}),
+                    cfg_cls(**{**self.event_lora_config.to_dict(), "targets": checkpoint_config.targets}),
                     checkpoint_config, context="Generator migration",
                 )
         self.install_event_lora()
@@ -1797,7 +1809,13 @@ class OSEDiffEventFiLMTest(torch.nn.Module):
             getattr(args, "unet_lora_parts", default_parts)
         )
         self.gen.eval()
-        self.weight_dtype = torch.float16 if getattr(args, "mixed_precision", "fp16") == "fp16" else torch.float32
+        mp = getattr(args, "mixed_precision", "fp16")
+        if mp == "fp16":
+            self.weight_dtype = torch.float16
+        elif mp == "bf16":
+            self.weight_dtype = torch.bfloat16
+        else:
+            self.weight_dtype = torch.float32
         self.gen.unet.to(self.device, dtype=self.weight_dtype)
         self.gen.vae.to(self.device, dtype=self.weight_dtype)
         self.gen.text_encoder.to(self.device, dtype=self.weight_dtype)

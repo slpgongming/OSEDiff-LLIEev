@@ -19,17 +19,20 @@ class RGBDegradationConfig:
     enabled: bool = True
     prob_start: float = 0.7
     prob_end: float = 0.3
-    darken_min: float = 0.25
-    darken_max: float = 0.65
-    blur_prob: float = 0.7
-    blur_sigma_min: float = 1.0
-    blur_sigma_max: float = 2.5
+    # 彻底关闭压暗（1.0），仅施加均值守恒的高频模糊擦边与噪声，防止诱导全局亮度偏移。
+    darken_min: float = 1.0
+    darken_max: float = 1.0
+    blur_prob: float = 0.95
+    blur_sigma_min: float = 1.2
+    blur_sigma_max: float = 3.0
     noise_prob: float = 0.8
     shot_noise_max: float = 0.03
     read_noise_max: float = 0.025
-    event_bias_prob: float = 0.8
-    patch_min_frac: float = 0.25
-    patch_max_frac: float = 0.65
+    event_bias_prob: float = 0.85
+    patch_min_frac: float = 0.15
+    patch_max_frac: float = 0.35
+    event_density_deadzone: float = 0.5
+    preserve_local_mean: bool = True
 
     def prob_at_step(self, step, max_steps):
         if not self.enabled:
@@ -82,11 +85,14 @@ def _build_local_mask(event_activity_hw, config, generator):
         and _sample_uniform(0.0, 1.0, generator, device) < config.event_bias_prob
     )
     if use_event_center:
-        # 从事件活跃像素中按概率抽样中心点，使退化精准命中事件边缘。
-        flat_weights = event_activity_hw.reshape(-1).float().clamp_min(0.0)
-        total = flat_weights.sum().item()
+        # 优先在超过暗电流死区的高密强边缘区域采样中心点，避免被全图暗电流底噪分散。
+        local_density = F.avg_pool2d(event_activity_hw.float(), kernel_size=9, stride=1, padding=4)
+        dense_weights = F.relu(local_density - float(config.event_density_deadzone)).reshape(-1)
+        if dense_weights.sum().item() <= 0:
+            dense_weights = event_activity_hw.reshape(-1).float().clamp_min(0.0)
+        total = dense_weights.sum().item()
         if total > 0:
-            probs = flat_weights / total
+            probs = dense_weights / total
             idx = int(torch.multinomial(probs, 1, generator=generator).item())
             cy, cx = divmod(idx, width)
             top = max(0, min(height - patch_h, cy - patch_h // 2))
@@ -100,11 +106,6 @@ def _build_local_mask(event_activity_hw, config, generator):
 
     mask = torch.zeros((1, 1, height, width), device=device, dtype=torch.float32)
     mask[:, :, top : top + patch_h, left : left + patch_w] = 1.0
-
-    # 与适度膨胀的事件活跃区取并集（50% 概率）并用模糊羽化边界，避免硬矩形接缝伪影。
-    if use_event_center and _sample_uniform(0.0, 1.0, generator, device) < 0.5:
-        ev_dilated = F.max_pool2d((event_activity_hw > 0).float(), kernel_size=15, stride=1, padding=7)
-        mask = torch.maximum(mask, ev_dilated * 0.85)
     mask = _apply_gaussian_blur(mask, sigma=3.0).clamp(0.0, 1.0)
     return mask
 
@@ -153,7 +154,8 @@ def apply_event_guided_rgb_degradation(
 
         degraded = img_01
         darken = _sample_uniform(config.darken_min, config.darken_max, generator, x_src.device)
-        degraded = degraded * darken
+        if darken != 1.0:
+            degraded = degraded * darken
 
         if _sample_uniform(0.0, 1.0, generator, x_src.device) < config.blur_prob:
             sigma = _sample_uniform(config.blur_sigma_min, config.blur_sigma_max, generator, x_src.device)
@@ -170,6 +172,13 @@ def apply_event_guided_rgb_degradation(
                 dtype=degraded.dtype,
             ) * noise_std
             degraded = (degraded + noise).clamp(0.0, 1.0)
+
+        if getattr(config, "preserve_local_mean", True) and darken == 1.0:
+            # 抵消低光暗区噪声截断带来的均值抬升，确保退化仅擦除高频边缘而不改变亮度均值。
+            denom = mask.sum(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
+            orig_mean = (img_01 * mask).sum(dim=(-2, -1), keepdim=True) / denom
+            deg_mean = (degraded * mask).sum(dim=(-2, -1), keepdim=True) / denom
+            degraded = (degraded + (orig_mean - deg_mean)).clamp(0.0, 1.0)
 
         mixed_01 = (img_01 * (1.0 - mask) + degraded * mask).clamp(0.0, 1.0)
         out[idx : idx + 1] = mixed_01 * 2.0 - 1.0

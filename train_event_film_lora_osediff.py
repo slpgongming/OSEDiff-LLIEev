@@ -24,7 +24,9 @@ from models.event_lora_utils import collect_event_lora_regularization, clear_eve
 from models.event_film_lora import parse_event_lora_targets
 from models.event_losses import (
     active_normalized_event_loss,
+    low_freq_luma_loss,
     make_shuffled_or_noise_events,
+    quiet_region_anchor_loss,
     shuffled_gate_rejection_loss,
 )
 from models.training_finite_checks import require_finite
@@ -245,7 +247,25 @@ def parse_args():
     parser.add_argument("--elora_alpha", type=float, default=4.0, help="ELoRA v2 rsLoRA 缩放分子：scaling = alpha / sqrt(rank)。")
     parser.add_argument("--elora_strides", type=parse_elora_strides, default=("s8", "s16"),
                         help="ELoRA v2 注入下采样倍率子集，例如 8,16 或 8,16,32（默认 8,16）。")
-    parser.add_argument("--elora_activity_tau", type=float, default=1.0, help="ELoRA v2 物理活跃度包络饱和系数 tau。")
+    parser.add_argument("--elora_activity_tau", type=float, default=0.5, help="ELoRA v2 物理活跃度包络饱和系数 tau。")
+    parser.add_argument(
+        "--elora_activity_deadzone",
+        type=float,
+        default=0.5,
+        help="ELoRA v2 局部平均事件密度暗电流死区阈值（0 表示关闭死区，SDE 推荐 0.5）。",
+    )
+    parser.add_argument(
+        "--disable_elora_zero_mean_delta",
+        action="store_true",
+        help="禁用 ELoRA v2 活跃区零均值（高通）残差投影；默认开启以禁止全局亮度 DC 偏移。",
+    )
+    parser.add_argument(
+        "--elora_block_scope",
+        type=str,
+        default="decoder",
+        choices=["all", "decoder", "encoder"],
+        help="ELoRA v2 注入范围：decoder（仅 up_blocks，避免经 mid_block/GroupNorm 全图扩散，推荐）、all 或 encoder。",
+    )
     parser.add_argument(
         "--vae_encode_mode",
         type=str,
@@ -321,8 +341,12 @@ def parse_args():
     parser.add_argument("--rgb_deg_prob_end", type=float, default=0.3)
     parser.add_argument("--shuffled_event_prob", type=float, default=None,
                         help="错位/噪声事件拒止概率；未指定时 elora_v2 默认 0.15，旧变体默认 0。")
-    parser.add_argument("--lambda_shuffled_gate", type=float, default=0.05,
-                        help="错位事件样本上的门控 L1 拒止损失权重。")
+    parser.add_argument("--lambda_shuffled_gate", type=float, default=0.5,
+                        help="错位事件样本上的残差+门控拒止损失权重。")
+    parser.add_argument("--lambda_luma", type=float, default=2.5,
+                        help="ELoRA v2 像素空间低频/全局亮度保真损失权重（防全局压暗偏移）。")
+    parser.add_argument("--lambda_quiet", type=float, default=1.0,
+                        help="ELoRA v2 无密集事件静态区像素锚定损失权重。")
     parser.add_argument("--val_every", type=int, default=0,
                         help="可选训练期场景隔离验证间隔步数（0 关闭）；需配合 --scene_split 使用。")
     parser.add_argument("--val_scene_subset", type=str, default="validation",
@@ -787,10 +811,25 @@ def main(args):
                         ) * args.lambda_shuffled_gate
                     else:
                         loss_shuffled_gate = x_pred.new_zeros((), dtype=torch.float32)
+                    if args.lambda_luma != 0:
+                        loss_luma = low_freq_luma_loss(x_pred, x_tgt) * args.lambda_luma
+                    else:
+                        loss_luma = x_pred.new_zeros((), dtype=torch.float32)
+                    if args.lambda_quiet != 0 and clean_mask.any():
+                        loss_quiet = quiet_region_anchor_loss(
+                            x_pred[clean_mask],
+                            x_tgt[clean_mask],
+                            events[clean_mask],
+                            deadzone=args.elora_activity_deadzone,
+                        ) * args.lambda_quiet
+                    else:
+                        loss_quiet = x_pred.new_zeros((), dtype=torch.float32)
                     smooth_reg = mod_reg = x_pred.new_zeros((), dtype=torch.float32)
                 else:
                     loss_edge = event_edge_loss(x_pred.float(), x_tgt.float(), events.float()) * args.lambda_edge
                     loss_shuffled_gate = x_pred.new_zeros((), dtype=torch.float32)
+                    loss_luma = x_pred.new_zeros((), dtype=torch.float32)
+                    loss_quiet = x_pred.new_zeros((), dtype=torch.float32)
                     if args.lambda_smooth != 0 or args.lambda_mod != 0:
                         smooth_reg, mod_reg = collect_event_lora_regularization(
                             accelerator.unwrap_model(model_gen).unet,
@@ -802,7 +841,16 @@ def main(args):
                         smooth_reg = mod_reg = x_pred.new_zeros((), dtype=torch.float32)
                 loss_smooth = smooth_reg * args.lambda_smooth
                 loss_mod = mod_reg * args.lambda_mod
-                loss = loss_l2 + loss_lpips + loss_edge + loss_shuffled_gate + loss_smooth + loss_mod
+                loss = (
+                    loss_l2
+                    + loss_lpips
+                    + loss_edge
+                    + loss_shuffled_gate
+                    + loss_luma
+                    + loss_quiet
+                    + loss_smooth
+                    + loss_mod
+                )
 
                 reg_runner = model_reg.module if hasattr(model_reg, "module") else model_reg
                 if args.lambda_vsd > 0:
@@ -867,6 +915,8 @@ def main(args):
                         "loss/lpips": loss_lpips.detach().item(),
                         "loss/edge": loss_edge.detach().item(),
                         "loss/shuffled_gate": loss_shuffled_gate.detach().item(),
+                        "loss/luma": loss_luma.detach().item(),
+                        "loss/quiet": loss_quiet.detach().item(),
                         "loss/smooth": loss_smooth.detach().item(),
                         "loss/mod": loss_mod.detach().item(),
                         "loss/vsd": loss_kl.detach().item(),

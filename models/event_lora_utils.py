@@ -368,7 +368,11 @@ def remap_legacy_event_film_state_dict(state_dict):
                 "_event_film_shared_modulation_heads",
                 "_event_lora_shared_heads_film_affine",
             )
-        elif ".modulator." not in new_key and "_event_lora_shared_heads" not in new_key:
+        elif (
+            ".modulator." not in new_key
+            and "_event_lora_shared_heads" not in new_key
+            and ".event_branch." not in new_key
+        ):
             new_key = new_key.replace(".event_proj.", ".modulator.event_proj.")
             new_key = new_key.replace(".z_proj.", ".modulator.z_proj.")
             new_key = new_key.replace(".modulation_head.", ".modulator.fusion.")

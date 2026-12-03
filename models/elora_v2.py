@@ -29,6 +29,16 @@ ELORA_V2_TARGET_SUFFIXES = {
 }
 ELORA_V2_DEFAULT_TARGETS = ("proj_in", "proj_out")
 ELORA_V2_ATTN_COMPARE_TARGETS = ("q", "v", "out")
+ELORA_V2_ALLOWED_SCOPES = ("all", "decoder", "encoder")
+
+
+def normalize_elora_v2_block_scope(value):
+    scope = str(value or "all").strip().lower()
+    if scope not in ELORA_V2_ALLOWED_SCOPES:
+        raise ValueError(
+            f"Invalid ELoRA v2 block_scope {value!r}; choose from {ELORA_V2_ALLOWED_SCOPES}."
+        )
+    return scope
 
 
 def parse_elora_v2_targets(value, allow_auto=False):
@@ -72,11 +82,16 @@ class ELoRAV2Config:
     mod_window_size: int = 8
     use_dwconv_pe: bool = True
     event_channels: int = 10
-    activity_tau: float = 1.0
+    activity_tau: float = 0.5
+    activity_deadzone: float = 0.5
+    zero_mean_delta: bool = True
+    block_scope: str = "decoder"
 
     def __post_init__(self):
         object.__setattr__(self, "targets", parse_elora_v2_targets(self.targets))
         object.__setattr__(self, "strides", parse_elora_strides(self.strides))
+        object.__setattr__(self, "zero_mean_delta", bool(self.zero_mean_delta))
+        object.__setattr__(self, "block_scope", normalize_elora_v2_block_scope(self.block_scope))
         if self.variant != "elora_v2":
             raise ValueError(f"Expected variant='elora_v2', got {self.variant!r}.")
         if self.rank <= 0 or self.mod_channels <= 0:
@@ -89,6 +104,8 @@ class ELoRAV2Config:
             raise ValueError("mod_window_size must be positive.")
         if self.event_channels <= 0 or self.activity_tau <= 0:
             raise ValueError("event_channels and activity_tau must be positive.")
+        if self.activity_deadzone < 0:
+            raise ValueError("activity_deadzone must be non-negative.")
 
     @property
     def scaling(self):
@@ -246,6 +263,7 @@ class DecoupledEventLoRABranch(nn.Module):
         self.rank = int(config.rank)
         self.lora_alpha = float(config.alpha)
         self.scaling = float(config.scaling)
+        self.zero_mean_delta = bool(getattr(config, "zero_mean_delta", True))
 
         self.lora_down_ev = nn.Linear(self.in_features, self.rank, bias=False)
         self.q_norm = PixelRMSNorm(self.rank)
@@ -295,11 +313,17 @@ class DecoupledEventLoRABranch(nn.Module):
         attended_map, null_map = self.cross_attn(u_map, event_feat, event_act)
         v_tilde = self.out_reduce(attended_map)
 
-        # 3x3 局部邻域物理包络：无事件邻域严格为 0，不跨平区泄漏。
-        neigh_act = F.max_pool2d(event_act, kernel_size=3, stride=1, padding=1)
+        # 直接使用经死区过滤后的物理密度包络，不再做 3x3 max_pool 膨胀导致静态区溢出。
+        neigh_act = event_act
         gate_prob = torch.sigmoid(self.gate_net(torch.cat([u_map, v_tilde], dim=1)))
         gate = neigh_act.to(dtype=gate_prob.dtype) * gate_prob
         gated_map = gate * v_tilde
+        if self.zero_mean_delta:
+            # 活跃区零均值（高通）投影：禁止 ELoRA 输出全局 DC 亮度偏移，且无事件区严格保持 0。
+            act_mask = (neigh_act > 0).to(dtype=gated_map.dtype)
+            denom = act_mask.sum(dim=(-2, -1), keepdim=True).clamp_min(1.0)
+            spatial_mean = (gated_map * act_mask).sum(dim=(-2, -1), keepdim=True) / denom
+            gated_map = (gated_map - spatial_mean) * act_mask
 
         gated_tokens = gated_map.flatten(2).transpose(1, 2).contiguous()
         delta_tokens = self.lora_up_ev(gated_tokens) * self.scaling
@@ -331,6 +355,7 @@ class DecoupledEventLoRAWrapper(nn.Module):
         self.rank = int(config.rank)
         self.lora_alpha = float(config.alpha)
         self.scaling = float(config.scaling)
+        self.zero_mean_delta = bool(getattr(config, "zero_mean_delta", True))
         self.event_branch = DecoupledEventLoRABranch(
             in_features=in_features,
             out_features=out_features,
@@ -341,6 +366,7 @@ class DecoupledEventLoRAWrapper(nn.Module):
         self.spatial_hw = None
         self.modulation_enabled = True
         self.last_gate = None
+        self.last_delta = None
         self.last_debug = {}
         self.last_aux = {}
         self.last_visuals = {}
@@ -374,6 +400,7 @@ class DecoupledEventLoRAWrapper(nn.Module):
 
     def clear_regularization_cache(self):
         self.last_gate = None
+        self.last_delta = None
         self.last_aux = {}
 
     def set_modulation_enabled(self, enabled):
@@ -397,6 +424,7 @@ class DecoupledEventLoRAWrapper(nn.Module):
         base_out = self.wrapped(hidden_states)
         if not self.modulation_enabled or self.event_feats is None or hidden_states.dim() not in (3, 4):
             self.last_gate = None
+            self.last_delta = None
             self.last_aux = {}
             self.last_visuals = {}
             self.last_debug = {
@@ -408,6 +436,7 @@ class DecoupledEventLoRAWrapper(nn.Module):
         spatial_hw = self._resolve_spatial_hw(hidden_states)
         delta, aux = self.event_branch(hidden_states, self.event_feats, spatial_hw, self.stride_key)
         self.last_gate = aux["gate"]
+        self.last_delta = delta
         self._record_debug(aux, base_out, delta, spatial_hw)
         return base_out + delta
 
